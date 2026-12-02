@@ -70,8 +70,8 @@ mv ~/.config/terminix ~/.config/tilix
 
 ### Optional Fonts
 In some of the screenshots, the `powerline` statusline shell plugin is used. In order to ensure it works well, you may need to install its [fonts](https://github.com/powerline/fonts)
-and ensure Tilix is aware of them. They can be installed via `sudo apt install fonts-powerline` on Debian/Ubuntu and `sudo dnf install powerline-fonts` on Fedora/RedHat-based
-Linux distributions.
+and ensure Tilix is aware of them. They can be installed via `sudo apt install fonts-powerline` on Debian/Ubuntu, `sudo dnf install powerline-fonts` on Fedora/RedHat-based
+Linux distributions and `sudo zypper install powerline-fonts` on openSUSE.
 After installing the fonts, select the "Powerline Symbols" font in Tilix via **Preferences -> Default -> Custom Font**. Sessions are updated automatically.
 
 ### Support
