@@ -905,7 +905,9 @@ private:
         }
         //Event handlers
         vteHandlers ~= vte.addOnChildExited(&onTerminalChildExited);
-        vte.addOnBell(delegate(VTE) {
+        vteHandlers ~= vte.addOnBell(delegate(VTE) {
+            if (vte is null) return;
+
             // Originally planned on not showing bell when window is not active but too many edge cases
             // like window is active in different monitor, window is visible but not active, just a message
             // to deal with IMHO. Notifications right solution for that
