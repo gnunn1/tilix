@@ -6,10 +6,12 @@
  module gx.tilix.terminal.password;
 
 import std.algorithm;
+import std.array;
 import std.conv;
 import std.experimental.logger;
 import std.process;
 import std.string;
+import std.typecons : No;
 import std.uuid;
 
 import gdk.Event;
@@ -51,6 +53,7 @@ import secret.Secret;
 import secret.Service;
 import secret.Value;
 
+import gx.gtk.dialog;
 import gx.gtk.util;
 import gx.i18n.l10n;
 
@@ -119,8 +122,8 @@ private:
                     response = ResponseType.CANCEL;
                     return true;
                 }
-                if (keyval == GdkKeysyms.GDK_Return) {
-                    response = ResponseType.APPLY;
+                if (keyval == GdkKeysyms.GDK_Return || keyval == GdkKeysyms.GDK_KP_Enter) {
+                    if (tv.getSelectedIter() !is null) response = ResponseType.APPLY;
                     return true;
                 }
             }
@@ -190,7 +193,10 @@ private:
                 scope(exit) {pd.destroy();}
                 pd.showAll();
                 if (pd.run() == ResponseType.OK) {
+                    // Not available while the list is being re-loaded
+                    if (collection is null) return;
                     ListG list = collection.getItems();
+                    if (list is null) return;
                     Item[] items = list.toArray!Item;
                     foreach (item; items) {
                         if (item.getSchemaName() == SCHEMA_NAME) {
@@ -198,8 +204,12 @@ private:
                             trace("ItemID " ~ itemID);
                             if (id == itemID) {
                                 trace("Modifying item...");
-                                item.setLabelSync(pd.label, null);
-                                item.setSecretSync(new Value(pd.password, pd.password.length, "text/plain"), null);
+                                try {
+                                    item.setLabelSync(pd.label, null);
+                                    item.setSecretSync(new Value(pd.password, pd.password.length, "text/plain"), null);
+                                } catch (GException ge) {
+                                    showErrorDialog(this, ge.msg, _("Edit Password"));
+                                }
                                 reload();
                                 break;
                             }
@@ -218,13 +228,15 @@ private:
                 HashTable ht = createHashTable();
                 immutable(char*) idz = toStringz(id);
                 ht.insert(cast(void*)attrID, cast(void*)idz);
-                Secret.passwordClearvSync(schema, ht, null);
-                foreach(index, row; rows) {
-                    if (row[1] == id) {
-                        std.algorithm.remove(rows, index);
-                    }
+                try {
+                    Secret.passwordClearvSync(schema, ht, null);
+                } catch (GException ge) {
+                    showErrorDialog(this, ge.msg, _("Insert Password"));
+                    return;
                 }
+                rows = rows.filter!(row => row[1] != id).array;
                 ls.remove(selected);
+                updateUI();
             }
         });
         bButtons.add(btnDelete);
@@ -246,7 +258,7 @@ private:
         selected = null;
         ls.clear();
         foreach(row; rows) {
-            if (se.getText().length ==0 || row[0].indexOf(se.getText()) >=0) {
+            if (se.getText().length ==0 || row[0].indexOf(se.getText(), No.caseSensitive) >= 0) {
                 TreeIter iter = ls.createIter();
                 ls.setValue(iter, COLUMN_NAME, row[0]);
                 ls.setValue(iter, COLUMN_ID, row[1]);
@@ -394,7 +406,14 @@ public:
             HashTable ht = createHashTable();
             immutable(char*) idz = toStringz(id);
             ht.insert(cast(void*)attrID, cast(void*)idz);
-            string password = Secret.passwordLookupvSync(schema, ht, null);
+            string password;
+            try {
+                password = Secret.passwordLookupvSync(schema, ht, null);
+            } catch (GException ge) {
+                showErrorDialog(this, ge.msg, _("Insert Password"));
+            }
+            // Do not send a lone return key when there is no password, for example because the keyring was not unlocked
+            if (password.length == 0) return null;
             if (gsSettings.getBoolean(SETTINGS_PASSWORD_INCLUDE_RETURN_KEY)) {
                 password ~= '\n';
             }
@@ -434,6 +453,7 @@ private:
         eLabel = new Entry();
         eLabel.setWidthChars(40);
         eLabel.setText(_label);
+        eLabel.setActivatesDefault(true);
         grid.attach(eLabel, 1, row, 1, 1);
         row++;
 
@@ -444,6 +464,7 @@ private:
         ePassword = new Entry();
         ePassword.setVisibility(false);
         ePassword.setText(_password);
+        ePassword.setActivatesDefault(true);
         grid.attach(ePassword, 1, row, 1, 1);
         row++;
 
@@ -454,10 +475,11 @@ private:
         eConfirmPassword = new Entry();
         eConfirmPassword.setVisibility(false);
         eConfirmPassword.setText(_password);
+        eConfirmPassword.setActivatesDefault(true);
         grid.attach(eConfirmPassword, 1, row, 1, 1);
         row++;
 
-        lblMatch = new Label("Password does not match confirmation");
+        lblMatch = new Label(_("Password does not match confirmation"));
         lblMatch.setSensitive(false);
         lblMatch.setNoShowAll(true);
         lblMatch.setHalign(GtkAlign.CENTER);

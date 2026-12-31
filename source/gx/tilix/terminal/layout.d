@@ -56,6 +56,7 @@ public:
         grid.attach(lblTitle, 0, row, 1, 1);
         eTitle = new Entry();
         eTitle.setWidthChars(20);
+        eTitle.setActivatesDefault(true);
         eTitle.setHexpand(true);
         if (Version.checkVersion(3,16, 0).length == 0) {
             grid.attach(createTitleEditHelper(eTitle, TitleEditScope.TERMINAL), 1, row, 1, 1);
@@ -71,6 +72,7 @@ public:
             eBadge = new Entry();
             eBadge.setHexpand(true);
             eBadge.setWidthChars(20);
+            eBadge.setActivatesDefault(true);
             if (Version.checkVersion(3,16, 0).length == 0) {
                 grid.attach(createTitleEditHelper(eBadge, TitleEditScope.TERMINAL), 1, row, 1, 1);
             } else {
@@ -92,6 +94,7 @@ public:
         grid.attach(lblCommand, 0, row, 1, 1);
         eCommand = new Entry();
         eCommand.setWidthChars(20);
+        eCommand.setActivatesDefault(true);
         grid.attach(eCommand, 1, row, 1, 1);
         row++;
 

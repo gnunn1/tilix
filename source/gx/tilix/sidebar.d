@@ -6,41 +6,43 @@ module gx.tilix.sidebar;
 
 import std.algorithm;
 import std.conv;
-import std.format;
+import std.datetime.stopwatch;
 import std.experimental.logger;
+import std.format;
+import std.math : abs;
+import std.range : zip;
+
+import cairo.Context;
+import cairo.Surface;
 
 import gdk.Atom;
 import gdk.DragContext;
 import gdk.Event;
 import gdk.Keysyms;
-import gdk.Pixbuf;
 import gdk.Screen;
 import gdk.Window: GdkWindow = Window;
 
 import gio.Settings : GSettings = Settings;
 
+import glib.c.functions : g_source_remove;
+
 import gobject.Signals;
 
 import gtk.Adjustment;
-import gtk.AspectFrame;
 import gtk.Box;
 import gtk.Button;
 import gtk.DragAndDrop;
 import gtk.EventBox;
-import gtk.Frame;
-import gtk.Grid;
 import gtk.Image;
 import gtk.Label;
 import gtk.ListBox;
 import gtk.ListBoxRow;
-import gtk.Main;
 import gtk.Overlay;
 import gtk.Revealer;
 import gtk.ScrolledWindow;
 import gtk.SelectionData;
 import gtk.TargetEntry;
 import gtk.Widget;
-import gtk.Window;
 
 import gx.gtk.cairo;
 import gx.gtk.util;
@@ -56,6 +58,11 @@ import gx.tilix.session;
 
 /**
  * Provides the session selecting sidebar
+ *
+ * Opening the sidebar has to be instant regardless of the number of sessions, so none of the thumbnails are
+ * drawn while opening it. Rows and their thumbnails are kept while the sidebar is closed, what is shown
+ * initially is the thumbnail from the last time. The ones that are outdated are then redrawn in small steps
+ * which leaves the application responsive while this happens, see queueRefresh.
  */
 class SideBar : Revealer {
 private:
@@ -69,6 +76,115 @@ private:
     ScrolledWindow sw;
 
     bool blockSelectedHandler;
+
+    /// Size of the thumbnails relative to the size of the window
+    enum THUMBNAIL_FACTOR = 0.20;
+    enum MIN_THUMBNAIL_WIDTH = 200;
+    enum MAX_THUMBNAIL_WIDTH = 320;
+    /// Approximate vertical space needed by a row in addition to the thumbnail
+    enum ROW_EXTRA_HEIGHT = 48;
+
+    /// Time that can be spent on drawing thumbnails before other events get their turn, in milliseconds
+    enum REFRESH_BUDGET_MS = 8;
+    /// Same priority that GTK uses for drawing so that neither of them has to wait for the other to finish
+    enum REFRESH_PRIORITY = 120;
+    /// How often to check for outdated thumbnails while the sidebar is open, in milliseconds
+    enum REFRESH_INTERVAL_MS = 1000;
+
+    /// The default of GTK is 250 which makes opening the sidebar feel slow
+    enum TRANSITION_MS = 120;
+
+    int thumbnailWidth = MIN_THUMBNAIL_WIDTH;
+    int thumbnailHeight = MIN_THUMBNAIL_WIDTH * 9 / 16;
+
+    // Rows that still have to be checked
+    SideBarRow[] refreshQueue;
+    uint refreshIdleID;
+    uint refreshTimeoutID;
+
+    // Scroll to the selected row as soon as the position of the rows is known
+    bool scrollPending;
+
+    /**
+     * Determines the size of the thumbnails. When there are a lot of sessions they are made smaller, within
+     * reason, so that more of them are visible without having to scroll.
+     */
+    void updateThumbnailSize(size_t count, int width, int height) {
+        if (width <= 1 || height <= 1 || count == 0) return;
+        double ratio = to!double(height) / width;
+        double available = (to!double(height) / count - ROW_EXTRA_HEIGHT) / ratio;
+        double desired = min(width * THUMBNAIL_FACTOR, MAX_THUMBNAIL_WIDTH, available);
+        thumbnailWidth = to!int(max(desired, MIN_THUMBNAIL_WIDTH));
+        // Windows can be much taller then they are wide
+        thumbnailHeight = clamp(to!int(thumbnailWidth * ratio), 20, thumbnailWidth * 2);
+    }
+
+    /**
+     * Check all rows for outdated thumbnails and redraw them when the application has nothing better to do,
+     * starting with the rows closest to the selected one since those are the ones that are visible.
+     */
+    void queueRefresh() {
+        SideBarRow[] rows = getRows();
+        ListBoxRow selected = lbSessions.getSelectedRow();
+        int index = (selected is null) ? 0 : selected.getIndex();
+        int[] distances = new int[](rows.length);
+        foreach (i, row; rows) distances[i] = abs(cast(int) i - index);
+        sort!((a, b) => a[0] < b[0], SwapStrategy.stable)(zip(distances, rows));
+        refreshQueue = rows;
+        if (refreshIdleID == 0 && refreshQueue.length > 0) {
+            refreshIdleID = threadsAddIdleDelegate(&refreshThumbnails, REFRESH_PRIORITY);
+        }
+    }
+
+    bool refreshThumbnails() {
+        StopWatch timer = StopWatch(AutoStart.yes);
+        while (refreshQueue.length > 0) {
+            SideBarRow row = refreshQueue[0];
+            refreshQueue = refreshQueue[1 .. $];
+            row.updateThumbnail(thumbnailWidth, thumbnailHeight);
+            if (refreshQueue.length > 0 && timer.peek.total!"msecs" >= REFRESH_BUDGET_MS) return true;
+        }
+        refreshIdleID = 0;
+        return false;
+    }
+
+    void startRefresh() {
+        queueRefresh();
+        if (refreshTimeoutID == 0) {
+            refreshTimeoutID = threadsAddTimeoutDelegate(REFRESH_INTERVAL_MS, delegate() {
+                queueRefresh();
+                return true;
+            });
+        }
+    }
+
+    void stopRefresh() {
+        refreshQueue = null;
+        if (refreshIdleID > 0) {
+            g_source_remove(refreshIdleID);
+            refreshIdleID = 0;
+        }
+        if (refreshTimeoutID > 0) {
+            g_source_remove(refreshTimeoutID);
+            refreshTimeoutID = 0;
+        }
+    }
+
+    /**
+     * Makes sure that the selected row is visible, preferably in the middle
+     */
+    void scrollToSelected() {
+        ListBoxRow row = lbSessions.getSelectedRow();
+        if (row is null) return;
+        GtkAllocation allocation;
+        row.getAllocation(allocation);
+        Adjustment adj = sw.getVadjustment();
+        if (allocation.height <= 1 || adj.getPageSize() <= 1) return;
+        if (allocation.y < adj.getValue() || allocation.y + allocation.height > adj.getValue() + adj.getPageSize()) {
+            // GTK takes care of values that are out of range
+            adj.setValue(allocation.y + (allocation.height - adj.getPageSize()) / 2);
+        }
+    }
 
     void onRowActivated(ListBoxRow row, ListBox) {
         SideBarRow sr = cast(SideBarRow) row;
@@ -89,7 +205,7 @@ private:
         trace("** Sidebar button press");
         // If button press happened outside of sidebar close it
         // Modified since DND uses eventbox so additional windows in play
-        if (event.getWindow() !is null && lbSessions.getWindow() !is null) {
+        if (event.getWindow() !is null && getWindow() !is null && lbSessions.getWindow() !is null) {
             if (event.getWindow().getWindowStruct() == getWindow().getWindowStruct() || event.getWindow().getWindowStruct() == lbSessions.getWindow().getWindowStruct()) {
                 return false;
             }
@@ -113,17 +229,35 @@ private:
             onClose.emit(sessionUUID, result);
             // Don't close if listener indicates it didn't close the session
             if (result.isAnyResult(false)) return;
-            lbSessions.remove(row);
-            reindexSessions();
+            // Closing the session normally updates the sidebar as well
+            if (row.getParent() !is null) {
+                removeRow(row);
+                reindexSessions();
+            }
         } else {
             tracef("Row for sessionUUID %s not found", sessionUUID);
         }
     }
 
+    SideBarRow[] getRows() {
+        return gx.gtk.util.getChildren!SideBarRow(lbSessions, false);
+    }
+
+    void removeRow(SideBarRow row) {
+        gx.util.array.remove(refreshQueue, row);
+        lbSessions.remove(row);
+
+        // Releases references so it can be GC'ed
+        row.release();
+
+        // Doesn't actually need the destroy but doesn't hurt
+        // and provides extra layer of safety
+        row.destroy();
+    }
+
     //Re-number the indexes, used after a delete
     void reindexSessions() {
-        SideBarRow[] rows = gx.gtk.util.getChildren!SideBarRow(lbSessions, false);
-        foreach(i, row; rows) {
+        foreach(i, row; getRows()) {
             row.sessionIndex = i + 1;
         }
     }
@@ -136,7 +270,7 @@ private:
             errorf("Unexpected error for DND, source or target row is null %s, %s", sourceUUID, targetUUID);
             return;
         }
-        reorderSessions(source, target);
+        reorderSessions(source, target, after);
     }
 
     void reorderSessions(SideBarRow source, SideBarRow target, bool after = false) {
@@ -219,7 +353,8 @@ private:
             ..
             case GdkKeysyms.GDK_9:
                 int num = keyval - GdkKeysyms.GDK_0 - 1;
-                if (num == -1) num = 10;
+                // Zero comes after nine on the keyboard, it's the tenth session
+                if (num == -1) num = 9;
                 ListBoxRow row = lbSessions.getRowAtIndex(num);
                 if (row !is null) {
                     lbSessions.selectRow(row);
@@ -264,8 +399,7 @@ private:
     */
 
     SideBarRow getRow(string sessionUUID) {
-        SideBarRow[] rows = gx.gtk.util.getChildren!SideBarRow(lbSessions, false);
-        foreach(row; rows) {
+        foreach(row; getRows()) {
             if (row.sessionUUID == sessionUUID) {
                 return row;
             }
@@ -302,6 +436,7 @@ public:
         setVexpand(true);
         setValign(GtkAlign.FILL);
         setSidebarPosition();
+        setTransitionDuration(TRANSITION_MS);
 
         lbSessions = new ListBox();
         lbSessions.setCanFocus(true);
@@ -321,82 +456,87 @@ public:
            }
             hide();
         });
-        sw.addOnMap(delegate(Widget) {
-            // Need to give some time for adjustment values to catch up
-            threadsAddTimeoutDelegate(20, delegate() {
-                //Make sure row is visible
-                Adjustment adj = sw.getVadjustment();
-                double increment = adj.getUpper() / lbSessions.getChildren().length;
-                double value = lbSessions.getSelectedRow().getIndex() * increment;
-                tracef("Adjustment Values: Lower=%f, Upper=%f, Value=%f, Row=%f", adj.getLower(), adj.getUpper(), adj.getValue(), value);
-                if (value + increment > adj.getValue() + adj.getPageSize) {
-                    adj.setValue(value);
-                }
-                return false;
-            });
+        lbSessions.addOnSizeAllocate(delegate(GdkRectangle*, Widget) {
+            if (scrollPending) {
+                scrollPending = false;
+                scrollToSelected();
+            }
         }, ConnectFlags.AFTER);
+
+        addOnDestroy(delegate(Widget) {
+            stopRefresh();
+            if (gsSettings !is null) {
+                gsSettings.destroy();
+                gsSettings = null;
+            }
+        });
 
         add(sw);
     }
 
     /**
-     * Populate the ListBox with a list of rows that correspond to the sessions. The code here
-     * tries to be smart and re-use existing rows when available and just update them as necessary.
-     * If there are more rows then sessions they get removed and destroyed, if there are less rows then
-     * sessions then new ones get added.
+     * Updates the rows so that they correspond to the sessions. Rows belong to a specific session and are re-used
+     * as long as the session exists, this way the sidebar can show the thumbnail it already has.
+     *
+     * Params:
+     *  sessions = The sessions in the order in which they need to be shown
+     *  notifications = The pending notifications by session UUID
+     *  width = The width of the area where sessions are displayed, this is used to determine the size of the thumbnails
+     *  height = The height of the same area
      */
-    void populateSessions(Session[] sessions, string currentSessionUUID, SessionNotification[string] notifications, int width, int height) {
-        trace("Populating sidebar sessions");
+    void updateSessions(Session[] sessions, SessionNotification[string] notifications, int width, int height) {
+        trace("Updating sidebar sessions");
         blockSelectedHandler = true;
         scope (exit) {
             blockSelectedHandler = false;
         }
 
-        SideBarRow[] rows = gx.gtk.util.getChildren!SideBarRow(lbSessions, false);
+        updateThumbnailSize(sessions.length, width, height);
 
-        ulong maxSessions = min(rows.length, sessions.length);
-        for (size_t i; i < maxSessions; i++) {
-            rows[i].updateUI(sessions[i], notifications, width, height);
-            if (sessions[i].uuid == currentSessionUUID) {
-                lbSessions.selectRow(rows[i]);
+        foreach (row; getRows()) {
+            if (!sessions.canFind!(session => session.uuid == row.sessionUUID)) {
+                removeRow(row);
             }
         }
 
-        if (rows.length > sessions.length) {
-            for (size_t i = sessions.length; i < rows.length; i++ ) {
-                SideBarRow row = rows[i];
-                lbSessions.remove(row);
-
-                // Releases sidebar reference so it can be GC'ed
-                row.release();
-
-                // Doesn't actually need the destroy but doesn't hurt
-                // and provides extra layer of safety
-                row.destroy();
-            }
-        } else {
-            for (size_t i = rows.length; i < sessions.length; i++) {
-                SideBarRow row = new SideBarRow(this, sessions[i], notifications, width, height);
-                row.sessionIndex = i + 1;
-                lbSessions.add(row);
-                if (sessions[i].uuid == currentSessionUUID) {
-                    lbSessions.selectRow(row);
+        foreach (i, session; sessions) {
+            int index = cast(int) i;
+            SideBarRow row = cast(SideBarRow) lbSessions.getRowAtIndex(index);
+            if (row is null || row.sessionUUID != session.uuid) {
+                row = getRow(session.uuid);
+                if (row is null) {
+                    row = new SideBarRow(this, session);
+                } else {
+                    // Sessions were re-ordered
+                    lbSessions.remove(row);
                 }
+                lbSessions.insert(row, index);
+                row.showAll();
             }
+            row.sessionIndex = i + 1;
+            row.update(session, notifications, thumbnailWidth, thumbnailHeight);
         }
-        lbSessions.showAll();
+        if (getRevealChild()) queueRefresh();
+    }
+
+    void focusSelected() {
+        ListBoxRow row = lbSessions.getSelectedRow();
+        if (row !is null) row.grabFocus();
     }
 
     override void setRevealChild(bool revealChild) {
         super.setRevealChild(revealChild);
         if (revealChild) {
+            scrollPending = true;
+            startRefresh();
             trace("** Show sidebar");
             if (!hasGrab()) {
                 grabAdd();
                 trace("** Getting Sidebar Grab");
             }
-            lbSessions.getSelectedRow().grabFocus();
+            focusSelected();
         } else {
+            stopRefresh();
             trace("** Hide sidebar");
             if (hasGrab()) {
                 grabRemove();
@@ -405,6 +545,9 @@ public:
         }
     }
 
+    /**
+     * Selects the row of the specified session
+     */
     void selectSession(string sessionUUID) {
         SideBarRow row = getRow(sessionUUID);
         if (row !is null) {
@@ -458,87 +601,45 @@ private:
 
 class SideBarRow : ListBoxRow {
 private:
+    Session session;
     string _sessionUUID;
-    Label lblIndex;
     SideBar sidebar;
-    Window dragImage;
     EventBox eb;
     Button btnClose;
     Image img;
+    Label lblIndex;
     Label lblName;
+    Label lblTerminalCount;
     Label lblNCount;
-    EventBox evNotification;
-    AspectFrame afNotification;
 
     gulong[] ebEventHandlerId;
     gulong closeButtonHandler;
 
+    // The thumbnail and what it was drawn from
+    Surface thumbnail;
+    size_t thumbnailHash;
+
     bool isRootWindow = false;
 
-    AspectFrame wrapWidget(Widget widget, string cssClass) {
-        AspectFrame af = new AspectFrame(null, 0.5, 0.5, 1.0, false);
-        af.setShadowType(ShadowType.NONE);
-        if (cssClass.length > 0) {
-            af.getStyleContext().addClass(cssClass);
-        }
-        af.add(widget);
-        return af;
-    }
+    enum DRAG_ICON_OPACITY = 0.85;
 
-    void createUI(Session session, SessionNotification[string] notifications, int width, int height) {
+    void createUI() {
+        img = new Image();
+        img.getStyleContext().addClass("tilix-session-thumbnail");
+        img.setHalign(GtkAlign.CENTER);
+
         Overlay overlay = new Overlay();
-        setAllMargins(overlay, 2);
-        Pixbuf pb = getWidgetImage(session.drawable, 0.20, width, height);
-        img = new Image(pb);
-        scope(exit) {
-            pb.destroy();
-        }
-        Frame imgframe = new Frame(img, null);
-        imgframe.setShadowType(ShadowType.IN);
-        overlay.add(imgframe);
-        //Create Notification and Session Numbers
-        Grid grid = new Grid();
-        setAllMargins(grid, 4);
+        overlay.setHalign(GtkAlign.CENTER);
+        overlay.add(img);
 
         // Label with notification count
         lblNCount = new Label("");
-        lblNCount.setUseMarkup(true);
-        lblNCount.setWidthChars(2);
+        lblNCount.getStyleContext().addClass("tilix-session-notification-count");
+        lblNCount.setHalign(GtkAlign.START);
+        lblNCount.setValign(GtkAlign.START);
         setAllMargins(lblNCount, 4);
-        evNotification = new EventBox();
-        evNotification.add(lblNCount);
-        afNotification = wrapWidget(evNotification, "tilix-notification-count");
-        afNotification.setNoShowAll(true);
-        grid.attach(afNotification, 0, 2, 1, 1);
-
-        Label leftSpacer = new Label("");
-        leftSpacer.setWidthChars(2);
-        grid.attach(wrapWidget(leftSpacer, null), 0, 1, 1, 1);
-
-        Label midSpacer = new Label("");
-        midSpacer.setHexpand(true);
-        midSpacer.setVexpand(true);
-        grid.attach(midSpacer, 1, 1, 1, 1);
-
-        lblName = new Label("");
-        lblName.setMarginLeft(2);
-        lblName.setMarginRight(2);
-        lblName.setEllipsize(PangoEllipsizeMode.END);
-        lblName.setHalign(GtkAlign.CENTER);
-        lblName.setHexpand(true);
-        lblName.setSensitive(false);
-        lblName.getStyleContext().addClass("tilix-session-name");
-        Box b = new Box(Orientation.HORIZONTAL, 4);
-        b.setHexpand(true);
-        b.add(lblName);
-        grid.attach(b, 1, 2, 1, 1);
-
-        lblIndex = new Label(format("%d", 0));
-        lblIndex.setValign(GtkAlign.END);
-        lblIndex.setVexpand(false);
-        setAllMargins(lblIndex, 4);
-        lblIndex.setWidthChars(2);
-        grid.attach(wrapWidget(lblIndex, "tilix-session-index"), 2, 2, 1, 1);
+        lblNCount.setNoShowAll(true);
+        overlay.addOverlay(lblNCount);
 
         //Add Close Button
         btnClose = new Button("window-close-symbolic", IconSize.MENU);
@@ -546,13 +647,43 @@ private:
         btnClose.setTooltipText(_("Close"));
         btnClose.setRelief(ReliefStyle.NONE);
         btnClose.setFocusOnClick(false);
-        grid.attach(btnClose, 2, 0, 1, 1);
+        btnClose.setCanFocus(false);
+        btnClose.setHalign(GtkAlign.END);
+        btnClose.setValign(GtkAlign.START);
+        setAllMargins(btnClose, 4);
+        overlay.addOverlay(btnClose);
 
-        overlay.addOverlay(grid);
+        // Everything describing the session goes below the thumbnail so it does not cover the terminals
+        lblIndex = new Label("");
+        lblIndex.getStyleContext().addClass("tilix-session-index");
+        lblIndex.setValign(GtkAlign.CENTER);
+
+        lblName = new Label("");
+        lblName.setEllipsize(PangoEllipsizeMode.END);
+        // Without a limit a long name determines the width of the sidebar
+        lblName.setMaxWidthChars(1);
+        lblName.setXalign(0.0);
+        lblName.setHexpand(true);
+        lblName.getStyleContext().addClass("tilix-session-name");
+
+        lblTerminalCount = new Label("");
+        lblTerminalCount.getStyleContext().addClass("dim-label");
+        lblTerminalCount.getStyleContext().addClass("tilix-session-terminal-count");
+        lblTerminalCount.setNoShowAll(true);
+
+        Box bCaption = new Box(Orientation.HORIZONTAL, 6);
+        bCaption.add(lblIndex);
+        bCaption.add(lblName);
+        bCaption.add(lblTerminalCount);
+
+        Box box = new Box(Orientation.VERTICAL, 4);
+        setAllMargins(box, 6);
+        box.add(overlay);
+        box.add(bCaption);
 
         //Setup drag and drop
         eb = new EventBox();
-        eb.add(overlay);
+        eb.add(box);
         // Drag and Drop
         TargetEntry[] targets = [new TargetEntry(SESSION_DND, TargetFlags.SAME_APP, 0)];
         eb.dragSourceSet(ModifierType.BUTTON1_MASK, targets, DragAction.MOVE);
@@ -560,8 +691,10 @@ private:
         ebEventHandlerId ~= eb.addOnDragDataGet(&onRowDragDataGet);
         ebEventHandlerId ~= eb.addOnDragDataReceived(&onRowDragDataReceived);
         ebEventHandlerId ~= eb.addOnDragBegin(&onRowDragBegin);
-        ebEventHandlerId ~= eb.addOnDragEnd(&onRowDragEnd);
         ebEventHandlerId ~= eb.addOnDragFailed(&onRowDragFailed);
+        // This one is not disconnected with the others, it has to be called even if the
+        // session disappears while it is being dragged
+        eb.addOnDragEnd(&onRowDragEnd);
 
         add(eb);
 
@@ -570,55 +703,29 @@ private:
         });
     }
 
-    void updateUI(Session session, SessionNotification[string] notifications, int width, int height) {
-        Pixbuf pb = getWidgetImage(session.drawable, 0.20, width, height);
-        scope(exit) {
-            pb.destroy();
-        }
-        img.setFromPixbuf(pb);
-        // Fix #1637
-        _sessionUUID = session.uuid;
-        lblName.setText(session.displayName);
-        if (session.uuid in notifications) {
-            SessionNotification sn = notifications[session.uuid];
-            lblNCount.setText(format("%d", sn.messages.length));
-            string tooltip;
-            foreach (j, message; sn.messages) {
-                if (j > 0) {
-                    tooltip ~= "\n\n";
-                }
-                tooltip ~= message._body;
-            }
-            evNotification.setTooltipText(tooltip);
-            afNotification.show();
-        } else {
-            afNotification.hide();
-        }
-    }
-
+    /**
+     * GTK owns the window that is used to show the icon and gets rid of it when the drag ends, see the
+     * comments in the Terminal class for why it's important not to use our own.
+     */
     void onRowDragBegin(DragContext dc, Widget widget) {
         isRootWindow = false;
-        Image image = new Image(getWidgetImage(this, 1.00));
-        image.show();
-
-        if (dragImage !is null) {
-            trace("*** Destroying the previous dragImage");
-            dragImage.destroy();
-            dragImage = null;
-        }
-
-        dragImage = new Window(GtkWindowType.POPUP);
-        dragImage.add(image);
-        DragAndDrop.dragSetIconWidget(dc, dragImage, 0, 0);
+        if (thumbnail is null) return;
+        int width, height;
+        img.getSizeRequest(width, height);
+        Surface surface = createSurfaceForWidget(this, width, height, true);
+        scope(exit) surface.destroy();
+        Context cr = Context.create(surface);
+        cr.setSourceSurface(thumbnail, 0, 0);
+        cr.paintWithAlpha(DRAG_ICON_OPACITY);
+        cr.destroy();
+        DragAndDrop.dragSetIconSurface(dc, surface);
     }
 
     void onRowDragEnd(DragContext dc, Widget widget) {
-        if (isRootWindow && sidebar.notifyIsActionAllowed(ActionType.DETACH_SESSION)) {
+        if (isRootWindow && sidebar !is null && sidebar.notifyIsActionAllowed(ActionType.DETACH_SESSION)) {
             detachSessionOnDrop(dc);
         }
-
-        dragImage.destroy();
-        dragImage = null;
+        isRootWindow = false;
 
         // Under Wayland needed to fix cursor sticking due to
         // GtkD holding reference to GTK DragReference
@@ -631,6 +738,11 @@ private:
     bool onRowDragFailed(DragContext dc, GtkDragResult dr, Widget widget) {
         trace("Drag Failed with ", dr);
         isRootWindow = false;
+        // Only dropping the session somewhere outside of a window detaches it, the user pressing escape
+        // or some other application taking over the mouse does not
+        if (dr != GtkDragResult.NO_TARGET || sidebar is null) return false;
+        // The mouse moved a bit while clicking on the session
+        if (isPointerOver(sidebar, dc.getDevice())) return false;
         //Only allow detach if whole hierarchy agrees (application, window, session)
         if (sidebar.notifyIsActionAllowed(ActionType.DETACH_SESSION)) {
             if (detachSessionOnDrop(dc)) return true;
@@ -664,18 +776,21 @@ private:
     }
 
     void onRowDragDataReceived(DragContext dc, int x, int y, SelectionData data, uint info, uint time, Widget widget) {
-        string sourceUUID = to!string(data.getDataWithLength()[0 .. $ - 1]);
+        // There is no data if the source disappeared
+        if (sidebar is null || data.getLength() <= 1) return;
+        string sourceUUID = data.getDataWithLength()[0 .. $ - 1].idup;
         tracef("Session UUID %s dropped", sourceUUID);
-        sidebar.reorderSessions(sourceUUID, sessionUUID);
+        // Dropping on the bottom half inserts it after this one, otherwise it's impossible to move a session to the end
+        sidebar.reorderSessions(sourceUUID, sessionUUID, y > widget.getAllocatedHeight() / 2);
     }
 
 public:
-    this(SideBar sidebar, Session session, SessionNotification[string] notifications, int width, int height) {
+    this(SideBar sidebar, Session session) {
         super();
         this.sidebar = sidebar;
+        this.session = session;
         _sessionUUID = session.uuid;
-        createUI(session, notifications, width, height);
-        updateUI(session, notifications, width, height);
+        createUI();
     }
 
     debug(Destructors) {
@@ -691,17 +806,74 @@ public:
      * garbage collected. We disconnect the event handlers that use that reference
      * and then set the reference to null.
      */
-    public void release() {
+    void release() {
         foreach(id; ebEventHandlerId) {
             Signals.handlerDisconnect(eb, id);
         }
-        Signals.handlerDisconnect(btnClose, closeButtonHandler);
-        this.sidebar = null;
+        ebEventHandlerId.length = 0;
+        if (closeButtonHandler > 0) {
+            Signals.handlerDisconnect(btnClose, closeButtonHandler);
+            closeButtonHandler = 0;
+        }
+        sidebar = null;
+        session = null;
+        if (thumbnail !is null) {
+            img.clear();
+            thumbnail.destroy();
+            thumbnail = null;
+        }
     }
 
-    public void update(Session session, SessionNotification[string] notifications, int width, int height) {
-        _sessionUUID = session.uuid;
-        updateUI(session, notifications, width, height);
+    /**
+     * Updates everything except for the thumbnail
+     */
+    void update(Session session, SessionNotification[string] notifications, int width, int height) {
+        this.session = session;
+        img.setSizeRequest(width, height);
+
+        string name = session.displayName;
+        if (lblName.getText() != name) {
+            lblName.setText(name);
+            lblName.setTooltipText(name);
+        }
+        lblTerminalCount.setText(format("\u00d7%d", session.terminalCount));
+        lblTerminalCount.setVisible(session.terminalCount > 1);
+
+        SessionNotification* sn = session.uuid in notifications;
+        if (sn !is null && sn.messages.length > 0) {
+            lblNCount.setText(to!string(sn.messages.length));
+            string tooltip;
+            foreach (i, message; sn.messages) {
+                if (i > 0) {
+                    tooltip ~= "\n\n";
+                }
+                tooltip ~= message._body;
+            }
+            lblNCount.setTooltipText(tooltip);
+            lblNCount.show();
+        } else {
+            lblNCount.hide();
+        }
+    }
+
+    /**
+     * Draws the thumbnail, does nothing if the one it has is still up to date
+     */
+    void updateThumbnail(int width, int height) {
+        if (session is null || session.inDestruction()) return;
+        session.prepareThumbnail();
+        size_t hash = hashOf(width, hashOf(height, hashOf(getScaleFactor(), session.thumbnailHash)));
+        if (thumbnail !is null && hash == thumbnailHash) return;
+
+        Surface surface = createSurfaceForWidget(this, width, height);
+        Context cr = Context.create(surface);
+        session.drawThumbnail(cr, width, height);
+        cr.destroy();
+        // The image has its own reference to the surface
+        img.setFromSurface(surface);
+        if (thumbnail !is null) thumbnail.destroy();
+        thumbnail = surface;
+        thumbnailHash = hash;
     }
 
     @property string sessionUUID() {

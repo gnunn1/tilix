@@ -128,6 +128,16 @@ private:
     }
 
     void parseGeometry(string value) {
+        try {
+            parseGeometryValues(value);
+        } catch (ConvException e) {
+            // Numbers that do not fit
+            errorf(_("Geometry string '%s' is invalid and could not be parsed"), value);
+            _geometry = Geometry.init;
+        }
+    }
+
+    void parseGeometryValues(string value) {
         trace("Parsing geometry string " ~ value);
         auto r = regex(GEOMETRY_PATTERN_FULL);
         auto m = matchFirst(value, r);
@@ -205,7 +215,7 @@ public:
         _quake = vd.contains(CMD_QUAKE);
         _version = vd.contains(CMD_VERSION);
         _preferences = vd.contains(CMD_PREFERENCES);
-        _exit = _version;
+        _exit = _exit || _version;
 
         string geometryParam = getValue(vd, CMD_GEOMETRY, vts);
         if (geometryParam.length > 0)
@@ -360,4 +370,12 @@ public:
     @property string group() {
         return _group;
     }
+}
+
+unittest {
+    CommandParameters cp;
+    cp.parseGeometry("80x24+10-20");
+    assert(cp.geometry == Geometry(10, -20, 80, 24, false, true, GeometryFlag.FULL));
+    cp.parseGeometry("99999999999x24");
+    assert(cp.geometry.flag == GeometryFlag.NONE);
 }

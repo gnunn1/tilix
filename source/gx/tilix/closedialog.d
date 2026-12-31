@@ -35,6 +35,7 @@ import gx.i18n.l10n;
 import gx.gtk.util;
 
 import gx.tilix.common;
+import gx.tilix.constants;
 import gx.tilix.preferences;
 
 public:
@@ -79,7 +80,7 @@ private:
 
     void createUI() {
         // Create icons
-        IconTheme iconTheme = new IconTheme();
+        IconTheme iconTheme = IconTheme.getDefault();
         IconInfo iconInfo = iconTheme.lookupIcon("utilities-terminal", 16, cast(IconLookupFlags) 0);
         if (iconInfo !is null) {
             pbTerminal = iconInfo.loadIcon();
@@ -90,7 +91,7 @@ private:
         setAllMargins(getContentArea(), 18);
         Box box = new Box(Orientation.VERTICAL, 6);
 
-        Label lbl = new Label("There are processes still running as shown below, close anyway?");
+        Label lbl = new Label(_("There are processes still running as shown below, close anyway?"));
         lbl.setHalign(GtkAlign.START);
         lbl.setMarginBottom(6);
         box.add(lbl);
@@ -99,16 +100,18 @@ private:
         loadProcesses();
 
         tv = new TreeView(ts);
-        tv.addOnKeyRelease(delegate(Event event, Widget) {
+        // This has to be the key press, the release can belong to a key that was pressed before the dialog was shown
+        // and would confirm closing everything without the user ever seeing the question
+        tv.addOnKeyPress(delegate(Event event, Widget) {
             uint keyval;
             if (event.getKeyval(keyval)) {
                 switch (keyval) {
                     case GdkKeysyms.GDK_Escape:
                         response(GtkResponseType.CANCEL);
-                        break;
-                    case GdkKeysyms.GDK_Return:
+                        return true;
+                    case GdkKeysyms.GDK_Return, GdkKeysyms.GDK_KP_Enter:
                         response(GtkResponseType.OK);
-                        break;
+                        return true;
                     default:
                 }
             }
@@ -162,7 +165,7 @@ private:
 
     void loadProcess(TreeIter parent, ProcessInformation pi) {
         TreeIter current = ts.createIter(parent);
-        if (pi.source == ProcessInfoSource.TERMINAL) {
+        if (pi.source == ProcessInfoSource.TERMINAL && pbTerminal !is null) {
             ts.setValue(current, COLUMNS.ICON, pbTerminal);
         }
         switch (pi.source) {
@@ -192,7 +195,7 @@ private:
             case ProcessInfoSource.SESSION:
                 return _("Close Session");
             case ProcessInfoSource.TERMINAL:
-                return _("Close Session");
+                return C_(SHORTCUT_LOCALIZATION_CONTEXT, "Close terminal");
         }
     }
 

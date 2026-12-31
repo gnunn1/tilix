@@ -108,7 +108,7 @@ private:
                 switch (keyval) {
                     case GdkKeysyms.GDK_Escape:
                         setRevealChild(false);
-                        vte.grabFocus();
+                        if (vte !is null) vte.grabFocus();
                         break;
                     case GdkKeysyms.GDK_Return:
                         if (event.key.state & GdkModifierType.SHIFT_MASK) {
@@ -137,17 +137,17 @@ private:
         Box bButtons = new Box(Orientation.HORIZONTAL, 0);
         bButtons.getStyleContext().addClass("linked");
 
-        Button btnNext = new Button("go-up-symbolic", IconSize.MENU);
-        btnNext.setTooltipText(_("Find next"));
-        btnNext.setActionName(getActionDetailedName(ACTION_PREFIX, ACTION_FIND_PREVIOUS));
-        btnNext.setCanFocus(false);
-        bButtons.add(btnNext);
-
-        Button btnPrevious = new Button("go-down-symbolic", IconSize.MENU);
+        Button btnPrevious = new Button("go-up-symbolic", IconSize.MENU);
         btnPrevious.setTooltipText(_("Find previous"));
-        btnPrevious.setActionName(getActionDetailedName(ACTION_PREFIX, ACTION_FIND_NEXT));
+        btnPrevious.setActionName(getActionDetailedName(ACTION_PREFIX, ACTION_FIND_PREVIOUS));
         btnPrevious.setCanFocus(false);
         bButtons.add(btnPrevious);
+
+        Button btnNext = new Button("go-down-symbolic", IconSize.MENU);
+        btnNext.setTooltipText(_("Find next"));
+        btnNext.setActionName(getActionDetailedName(ACTION_PREFIX, ACTION_FIND_NEXT));
+        btnNext.setCanFocus(false);
+        bButtons.add(btnNext);
 
         bSearch.add(bButtons);
 
@@ -157,7 +157,7 @@ private:
         btnClose.setFocusOnClick(true);
         btnClose.addOnClicked(delegate(Button) {
             setRevealChild(false);
-            vte.grabFocus();
+            if (vte !is null) vte.grabFocus();
         });
         bSearch.packEnd(btnClose, false, false, 0);
 
@@ -171,6 +171,10 @@ private:
         GSettings gsGeneral = new GSettings(SETTINGS_ID);
 
         sagSearch = new SimpleActionGroup();
+
+        // These have to match the initial state of the actions below
+        matchCase = gsGeneral.getBoolean(SETTINGS_SEARCH_DEFAULT_MATCH_CASE);
+        entireWordOnly = gsGeneral.getBoolean(SETTINGS_SEARCH_DEFAULT_MATCH_ENTIRE_WORD);
 
         registerAction(sagSearch, ACTION_SEARCH_PREFIX, ACTION_SEARCH_MATCH_CASE, null, delegate(GVariant value, SimpleAction sa) {
             matchCase = !sa.getState().getBoolean();
@@ -193,7 +197,7 @@ private:
         registerAction(sagSearch, ACTION_SEARCH_PREFIX, ACTION_SEARCH_WRAP_AROUND, null, delegate(GVariant value, SimpleAction sa) {
             bool newState = !sa.getState().getBoolean();
             sa.setState(new GVariant(newState));
-            vte.searchSetWrapAround(newState);
+            if (vte !is null) vte.searchSetWrapAround(newState);
         }, null, gsGeneral.getValue(SETTINGS_SEARCH_DEFAULT_WRAP_AROUND));
 
         updateActionsState ();
@@ -214,12 +218,13 @@ private:
     {
         auto action = cast(SimpleAction) sagSearch.lookup(ACTION_SEARCH_MATCH_REGEX);
         bool alwaysUseRegex = gsSettings.getBoolean(SETTINGS_ALWAYS_USE_REGEX_IN_SEARCH);
+        matchAsRegex = alwaysUseRegex || gsSettings.getBoolean(SETTINGS_SEARCH_DEFAULT_MATCH_AS_REGEX);
         action.setEnabled(!alwaysUseRegex);
-        action.setState(new GVariant(alwaysUseRegex));
-        matchAsRegex = alwaysUseRegex;
+        action.setState(new GVariant(matchAsRegex));
     }
 
     void setTerminalSearchCriteria() {
+        if (vte is null) return;
         string text = seSearch.getText();
         if (text.length == 0) {
             vte.searchSetRegex(null, 0);
@@ -229,14 +234,14 @@ private:
         if (!matchAsRegex)
             text = GRegex.escapeString(text);
         if (entireWordOnly)
-            text = format("\\b%s\\b", text);
+            text = format("\\b(?:%s)\\b", text);
 
         try {
             uint flags = PCRE2Flags.UTF | PCRE2Flags.MULTILINE | PCRE2Flags.NO_UTF_CHECK;
             if (!matchCase) {
                 flags |= PCRE2Flags.CASELESS;
             }
-            trace("Setting VTE.Regex for pattern %s", text);
+            tracef("Setting VTE.Regex for pattern %s", text);
             vte.searchSetRegex(VRegex.newSearch(text, -1, flags), 0);
             seSearch.getStyleContext().removeClass("error");
         } catch (GException ge) {
@@ -256,36 +261,55 @@ public:
         this.terminalActions = terminalActions;
 
         gsSettings = new GSettings(SETTINGS_ID);
-        createUI();
         gsSettings.addOnChanged(delegate(string key, GSettings) {
-            if (key == SETTINGS_ALWAYS_USE_REGEX_IN_SEARCH)
+            if (key == SETTINGS_ALWAYS_USE_REGEX_IN_SEARCH && sagSearch !is null)
                 updateActionsState();
         });
 
         this.addOnDestroy(delegate(Widget) {
             this.vte = null;
             this.terminalActions = null;
+            if (gsSettings !is null) {
+                gsSettings.destroy();
+                gsSettings = null;
+            }
         });
+    }
+
+    /**
+     * Every terminal has one of these but most of them are never used, the user
+     * interface is only created the first time that it is needed.
+     */
+    private void ensureUI() {
+        if (seSearch !is null) return;
+        createUI();
         seSearch.addOnFocusIn(delegate(Event event, Widget widget) {
             onSearchEntryFocusIn.emit(widget);
             return false;
         });
-        seSearch.addOnFocusIn(delegate(Event event, Widget widget) {
+        seSearch.addOnFocusOut(delegate(Event event, Widget widget) {
             onSearchEntryFocusOut.emit(widget);
             return false;
         });
+        getChild().showAll();
+    }
+
+    override void setRevealChild(bool revealChild) {
+        if (revealChild) ensureUI();
+        super.setRevealChild(revealChild);
     }
 
     void focusSearchEntry() {
+        ensureUI();
         seSearch.grabFocus();
     }
 
     bool hasSearchEntryFocus() {
-        return seSearch.hasFocus();
+        return seSearch !is null && seSearch.hasFocus();
     }
 
     bool isSearchEntryFocus() {
-        return seSearch.isFocus();
+        return seSearch !is null && seSearch.isFocus();
     }
 
     GenericEvent!(Widget) onSearchEntryFocusIn;

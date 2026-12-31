@@ -8,7 +8,11 @@ import std.algorithm;
 import std.array;
 
 /**
- * Removes the specified element from the array (once).
+ * Removes all occurrences of the specified element from the array.
+ *
+ * A new array is assigned rather then changing the existing one in place, this is
+ * important because arrays are often modified by an event handler while something
+ * further up the call stack is still iterating over it.
  *
  * Params:
  *  array   = The array to remove the item from.
@@ -17,11 +21,8 @@ import std.array;
  * Adapted from grestful, modified to explicitly check index
  */
 void remove(T)(ref T[] array, T element) {
-    auto index = array.countUntil(element);
-    while (index >= 0) {
-        array[index] = null;
-        array = std.algorithm.remove(array, index);
-        index = array.countUntil(element);
+    if (array.canFind(element)) {
+        array = array.filter!(e => e != element).array;
     }
 }
 
@@ -32,4 +33,13 @@ unittest {
     assert(test == ["test2", "test3"]);
     remove(test, "test4");
     assert(test == ["test2", "test3"]);
+
+    // Removing while iterating visits every element
+    string[] visited;
+    foreach(item; test) {
+        visited ~= item;
+        remove(test, item);
+    }
+    assert(visited == ["test2", "test3"]);
+    assert(test.length == 0);
 }

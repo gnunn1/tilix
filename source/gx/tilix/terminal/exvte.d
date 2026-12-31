@@ -194,6 +194,18 @@ static if (COMPILE_VTE_BACKGROUND_COLOR) {
     }
 }
 
+    // GtkD only gained a binding for vte_terminal_paste_text in 3.11, provide it
+    // ourselves so that Tilix can still be built with GtkD 3.10
+    static if (!__traits(hasMember, Terminal, "pasteText")) {
+        /**
+         * Sends text to the terminal's child as if pasted, i.e. it honours
+         * bracketed paste mode.
+         */
+        public void pasteText(string text) {
+            c_vte_terminal_paste_text(vteTerminal, Str.toStringz(text));
+        }
+    }
+
     /**
      * Returns the child pid running in the terminal or -1
      * if no child pid is running. May also return the VTE gpid
@@ -219,6 +231,7 @@ import vte.c.functions;
 __gshared extern(C) {
 	int function(VteTerminal* terminal) c_vte_terminal_get_disable_bg_draw;
 	void function(VteTerminal* terminal, int isAudible) c_vte_terminal_set_disable_bg_draw;
+	void function(VteTerminal* terminal, const(char)* text) c_vte_terminal_paste_text;
 
 	static if (COMPILE_VTE_BACKGROUND_COLOR) {
 		void function(VteTerminal* terminal, GdkRGBA* color) c_vte_terminal_get_color_background_for_draw;
@@ -235,6 +248,7 @@ static if (COMPILE_VTE_BACKGROUND_COLOR) {
 shared static this() {
 	Linker.link(vte_terminal_get_disable_bg_draw, "vte_terminal_get_disable_bg_draw", LIBRARY_VTE);
 	Linker.link(vte_terminal_set_disable_bg_draw, "vte_terminal_set_disable_bg_draw", LIBRARY_VTE);
+	Linker.link(c_vte_terminal_paste_text, "vte_terminal_paste_text", LIBRARY_VTE);
 
 	static if (COMPILE_VTE_BACKGROUND_COLOR) {
 		Linker.link(vte_terminal_get_color_background_for_draw, "vte_terminal_get_color_background_for_draw", LIBRARY_VTE);

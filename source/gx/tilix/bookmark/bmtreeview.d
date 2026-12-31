@@ -195,6 +195,13 @@ private:
         //Move bookmark first
         Bookmark bmTarget = bmMgr.get(ts.getValueString(target, Columns.UUID));
         Bookmark bmSource = bmMgr.get(ts.getValueString(source, Columns.UUID));
+        // Only folders can hold other bookmarks
+        if (cast(FolderBookmark) bmTarget is null) {
+            if (tvdp == TreeViewDropPosition.INTO_OR_BEFORE) tvdp = TreeViewDropPosition.BEFORE;
+            else if (tvdp == TreeViewDropPosition.INTO_OR_AFTER) tvdp = TreeViewDropPosition.AFTER;
+        }
+        // Dropped where it already is
+        if (bmTarget is bmSource) return;
         try {
             switch (tvdp) {
                 case TreeViewDropPosition.BEFORE:
@@ -251,6 +258,8 @@ private:
         foreach(column; EnumMembers!Columns) {
             ts.setValue(iter, column, ts.getValue(source, column));
         }
+        FolderBookmark folder = cast(FolderBookmark) bmSource;
+        if (folder !is null) loadBookmarks(ts, iter, folder, false, icons);
         ts.remove(source);
     }
 
@@ -377,7 +386,8 @@ void loadBookmarks(TreeStore ts, TreeIter current, FolderBookmark parent, bool f
 
 TreeIter addBookmarktoParent(TreeStore ts, TreeIter parent, Bookmark bm, Pixbuf[] icons) {
     TreeIter result = ts.createIter(parent);
-    ts.setValue(result, Columns.ICON, icons[cast(uint)bm.type()]);
+    Pixbuf icon = icons[cast(uint)bm.type()];
+    if (icon !is null) ts.setValue(result, Columns.ICON, icon);
     ts.setValue(result, Columns.NAME, bm.name);
     ts.setValue(result, Columns.UUID, bm.uuid);
     ts.setValue(result, Columns.FILTER,  true);

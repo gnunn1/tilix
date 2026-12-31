@@ -63,7 +63,7 @@ private:
 
         ls = new ListStore([GType.STRING, GType.STRING, GType.BOOLEAN]);
         foreach(link; links) {
-            foreach(value; csvReader!(Tuple!(string, string, string))(link)) {
+            foreach(value; readRows(link)) {
                 TreeIter iter = ls.createIter();
                 ls.setValue(iter, COLUMN_REGEX, value[0]);
                 ls.setValue(iter, COLUMN_CMD, value[1]);
@@ -143,6 +143,7 @@ private:
             TreeIter selected = tv.getSelectedIter();
             if (selected) {
                 ls.remove(selected);
+                updateUI();
             }
         });
         buttons.add(btnDelete);
@@ -154,6 +155,7 @@ private:
             if (selected !is null) {
                 TreeIter previous = selected.copy(selected);
                 if (ls.iterPrevious(previous)) ls.swap(selected, previous);
+                updateUI();
             }
         });
         buttons.add(btnMoveUp);
@@ -165,6 +167,7 @@ private:
             if (selected !is null) {
                 TreeIter next = selected.copy(selected);
                 if (ls.iterNext(next)) ls.swap(selected, next);
+                updateUI();
             }
         });
         buttons.add(btnMoveDown);
@@ -235,7 +238,7 @@ private:
 
         ls = new ListStore([GType.STRING, GType.STRING, GType.STRING]);
         foreach(trigger; triggers) {
-            foreach(value; csvReader!(Tuple!(string, string, string))(trigger)) {
+            foreach(value; readRows(trigger)) {
                 TreeIter iter = ls.createIter();
                 ls.setValue(iter, COLUMN_REGEX, value[0]);
                 ls.setValue(iter, COLUMN_ACTION, _(value[1]));
@@ -312,7 +315,8 @@ private:
         Box buttons = new Box(Orientation.VERTICAL, 6);
         Button btnAdd = new Button(_("Add"));
         btnAdd.addOnClicked(delegate(Button) {
-            ls.createIter();
+            TreeIter iter = ls.createIter();
+            ls.setValue(iter, COLUMN_ACTION, _(SETTINGS_PROFILE_TRIGGER_ACTION_VALUES[0]));
             selectRow(tv, ls.iterNChildren(null) - 1, null);
         });
         buttons.add(btnAdd);
@@ -321,6 +325,7 @@ private:
             TreeIter selected = tv.getSelectedIter();
             if (selected) {
                 ls.remove(selected);
+                updateUI();
             }
         });
         buttons.add(btnDelete);
@@ -369,8 +374,11 @@ public:
         foreach (TreeIter iter; TreeIterRange(ls)) {
             string regex = ls.getValueString(iter, COLUMN_REGEX);
             if (regex.length == 0) continue;
+            string action = ls.getValueString(iter, COLUMN_ACTION);
+            action = localizedActions.get(action, action);
+            if (action.length == 0) continue;
             results ~= escapeCSV(regex) ~ ',' ~
-                       escapeCSV(localizedActions[ls.getValueString(iter, COLUMN_ACTION)]) ~ ',' ~
+                       escapeCSV(action) ~ ',' ~
                        escapeCSV(ls.getValueString(iter, COLUMN_PARAMETERS));
         }
         return results;
@@ -378,6 +386,21 @@ public:
 }
 
 private:
+
+/**
+ * Parses the value of a setting, whatever can't be understood is ignored
+ */
+Tuple!(string, string, string)[] readRows(string value) {
+    Tuple!(string, string, string)[] result;
+    try {
+        foreach(row; csvReader!(Tuple!(string, string, string))(value)) {
+            result ~= row;
+        }
+    } catch (Exception e) {
+        errorf("Ignoring invalid value '%s': %s", value, e.msg);
+    }
+    return result;
+}
 
 Label createErrorLabel() {
     Label lblErrors = new Label("");

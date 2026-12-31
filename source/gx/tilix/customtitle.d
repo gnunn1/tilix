@@ -86,7 +86,7 @@ private:
                         setViewMode(ViewMode.LABEL);
                         onCancelEdit.emit();
                         return true;
-                    case GdkKeysyms.GDK_Return:
+                    case GdkKeysyms.GDK_Return, GdkKeysyms.GDK_KP_Enter:
                         onTitleChange.emit(eTitle.getText());
                         setViewMode(ViewMode.LABEL);
                         return true;
@@ -178,9 +178,7 @@ private:
         if (result.getResults().length == 0) return;
         else value = result.getResults()[0];
 
-        if (value.length > 0) {
-            eTitle.setText(value);
-        }
+        eTitle.setText(value);
         setViewMode(ViewMode.EDITOR);
     }
 
@@ -201,11 +199,11 @@ private:
         Signals.handlerUnblock(eTitle, focusOutHandlerId);
     }
 
-	extern(C) static bool timeoutCallback(CustomTitle ct) {
+	extern(C) static int timeoutCallback(CustomTitle ct) {
         trace("Timeout callback received");
-        ct.doEdit();
         ct.timeoutID = 0;
-        return false;
+        ct.doEdit();
+        return 0;
 	}
 
 public:

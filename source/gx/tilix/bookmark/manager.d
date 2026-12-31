@@ -24,6 +24,7 @@ import gtk.IconTheme;
 import gtk.StyleContext;
 import gtk.Widget;
 
+import gx.gtk.threads;
 import gx.i18n.l10n;
 
 import gx.tilix.constants;
@@ -290,7 +291,16 @@ public:
     }
 
     @property string terminalCommand() {
-        return "cd " ~ _path.replace(" ", "\\ ");
+        import std.ascii: isAlphaNum;
+        import std.utf: byCodeUnit;
+
+        // Escape everything that has a special meaning for the shell
+        string result = "cd ";
+        foreach(c; _path.byCodeUnit) {
+            if (c < 0x80 && !isAlphaNum(c) && !"/._-+,:@%=~".canFind(c)) result ~= '\\';
+            result ~= c;
+        }
+        return result;
     }
 }
 
@@ -442,11 +452,12 @@ public:
                 result = "ftp";
                 if (_protocolType == ProtocolType.SFTP) {
                     result = "s" ~ result;
+                    if (port > 0) result ~= " -P " ~ to!string(port);
                 }
                 if (params.length > 0) result ~= " " ~ params;
                 if (user.length > 0) result ~= " " ~ user ~ "@" ~ host;
                 else result ~= " " ~ host;
-                if (port > 0) result ~= " " ~ to!string(port);
+                if (port > 0 && _protocolType == ProtocolType.FTP) result ~= " " ~ to!string(port);
                 break;
             default:
         }
@@ -517,6 +528,10 @@ private:
     Bookmark[string] bookmarks;
 
     bool _changed = false;
+    bool loading = false;
+
+    enum SAVE_DELAY_MS = 1000;
+    uint saveID;
 
     /**
      * Remove all references to folder and it's children
@@ -558,7 +573,7 @@ public:
 
     void remove(Bookmark bm) {
         if (bm is null || bm.parent is null) {
-            error("Unexpected error, bookmark %s is nuill or bookmark has no parent", bm.name);
+            error("Unexpected error, bookmark is null or bookmark has no parent");
             return;
         }
         tracef("Removing %s from folder %s", bm.name, bm.parent.name);
@@ -567,17 +582,34 @@ public:
         clear(cast(FolderBookmark) bm);
     }
 
+    /**
+     * Checks that source can be moved next to, or into, the target.
+     */
+    private void checkMove(Bookmark target, Bookmark source) {
+        if (target is null || source is null || source.parent is null) {
+            throw new BookmarkException("Bookmark cannot be moved");
+        }
+        for (Bookmark bm = target; bm !is null; bm = bm.parent) {
+            if (bm is source) throw new BookmarkException("Bookmark cannot be moved into itself");
+        }
+    }
+
     void moveBefore(Bookmark target, Bookmark source) {
+        checkMove(target, source);
+        if (target.parent is null) throw new BookmarkException("Target has no parent");
         source.parent.remove(source);
         target.parent.insertBefore(target, source);
     }
 
     void moveAfter(Bookmark target, Bookmark source) {
+        checkMove(target, source);
+        if (target.parent is null) throw new BookmarkException("Target has no parent");
         source.parent.remove(source);
         target.parent.insertAfter(target, source);
     }
 
     void moveInto(FolderBookmark target, Bookmark source) {
+        checkMove(target, source);
         source.parent.remove(source);
         target.add(source);
     }
@@ -595,18 +627,33 @@ public:
     }
 
     void save() {
-        string path = buildPath(Util.getUserConfigDir(), APPLICATION_CONFIG_FOLDER);
-        if (!exists(path)) {
-            mkdirRecurse(path);
+        try {
+            string path = buildPath(Util.getUserConfigDir(), APPLICATION_CONFIG_FOLDER);
+            if (!exists(path)) {
+                mkdirRecurse(path);
+            }
+            string filename = buildPath(path, BOOKMARK_FILE);
+            string json = root.serialize(null).toPrettyString();
+            if (exists(filename) && isSymlink(filename)) {
+                write(filename, json);
+            } else {
+                // Never leave a partially written file behind
+                string temp = filename ~ ".tmp";
+                write(temp, json);
+                rename(temp, filename);
+            }
+            _changed = false;
+        } catch (Exception e) {
+            error("Could not save bookmarks");
+            error(e);
         }
-        string filename = buildPath(path, BOOKMARK_FILE);
-        string json = root.serialize(null).toPrettyString();
-        write(filename, json);
     }
 
     void load() {
         string filename = buildPath(Util.getUserConfigDir(), APPLICATION_CONFIG_FOLDER, BOOKMARK_FILE);
         if (exists(filename)) {
+            loading = true;
+            scope(exit) {loading = false;}
             try {
                 string json = readText(filename);
                 JSONValue value = parseJSON(json);
@@ -614,14 +661,29 @@ public:
             } catch (Exception e) {
                 error(_("Could not load bookmarks due to unexpected error"));
                 error(e);
-                //TODO: Copy bad file
+                // It is going to be overwritten when a bookmark is changed
+                try {
+                    copy(filename, filename ~ ".bak");
+                } catch (Exception copyError) {
+                    error(copyError);
+                }
             }
         }
         _changed = false;
     }
 
+    /**
+     * Marks the bookmarks as changed, they are saved a moment later so they are
+     * not lost when the application doesn't get to shut down normally.
+     */
     void changed() {
         _changed = true;
+        if (saveID != 0 || loading) return;
+        saveID = threadsAddTimeoutDelegate(SAVE_DELAY_MS, delegate() {
+            saveID = 0;
+            if (_changed) save();
+            return false;
+        });
     }
 
     @property FolderBookmark root() {
@@ -655,8 +717,15 @@ Pixbuf[] getBookmarkIcons(Widget widget) {
     }
     foreach(name; names) {
         IconInfo iconInfo = iconTheme.lookupIcon(name, 16, IconLookupFlags.GENERIC_FALLBACK);
-        bool wasSymbolic;
-        icons ~= iconInfo.loadSymbolic(fg, null, null, null, wasSymbolic);
+        Pixbuf icon;
+        try {
+            bool wasSymbolic;
+            if (iconInfo !is null) icon = iconInfo.loadSymbolic(fg, null, null, null, wasSymbolic);
+        } catch (Exception e) {
+            error(e);
+        }
+        if (icon is null) warningf("Icon %s could not be loaded", name);
+        icons ~= icon;
     }
     bmIcons = icons;
     return icons;
@@ -704,4 +773,42 @@ unittest {
 
     FolderBookmark test = new FolderBookmark();
     test.deserialize(json);
+}
+
+unittest {
+    import std.exception: assertThrown;
+
+    initBookmarkManager();
+    FolderBookmark root = bmMgr.root;
+    FolderBookmark outer = new FolderBookmark("outer");
+    FolderBookmark inner = new FolderBookmark("inner");
+    PathBookmark path = new PathBookmark("path", "/tmp/a b/$(id)'s");
+    bmMgr.add(root, outer);
+    bmMgr.add(outer, inner);
+    bmMgr.add(root, path);
+
+    // Moving something next to or into itself changes nothing
+    assertThrown!BookmarkException(bmMgr.moveBefore(path, path));
+    assertThrown!BookmarkException(bmMgr.moveAfter(path, path));
+    assertThrown!BookmarkException(bmMgr.moveInto(outer, outer));
+    assertThrown!BookmarkException(bmMgr.moveInto(inner, outer));
+    assert(path.parent is root && outer.parent is root && inner.parent is outer);
+
+    bmMgr.moveInto(inner, path);
+    assert(path.parent is inner && inner.list.length == 1 && root.list.length == 1);
+
+    // Folder names are not executed by the shell
+    assert(path.terminalCommand == "cd /tmp/a\\ b/\\$\\(id\\)\\'s");
+    path.path = "~/Development/tilix-1.9";
+    assert(path.terminalCommand == "cd ~/Development/tilix-1.9");
+
+    RemoteBookmark remote = new RemoteBookmark();
+    remote.host = "example.com";
+    remote.user = "me";
+    remote.port = 2222;
+    assert(remote.terminalCommand == "ssh me@example.com -p 2222");
+    remote.protocolType = ProtocolType.SFTP;
+    assert(remote.terminalCommand == "sftp -P 2222 me@example.com");
+    remote.protocolType = ProtocolType.FTP;
+    assert(remote.terminalCommand == "ftp me@example.com 2222");
 }

@@ -118,10 +118,12 @@ private:
 
     void deleteBookmark(Button button) {
         tv.removeBookmark();
+        updateUI();
     }
 
     void unselectBookmark(Button button) {
-        tv.getSelection().unselectIter(tv.getSelectedIter());
+        tv.getSelection().unselectAll();
+        updateUI();
     }
 
 public:
