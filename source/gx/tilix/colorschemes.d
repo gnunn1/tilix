@@ -103,7 +103,8 @@ class ColorScheme {
 
             return false;
         }
-        if (useThemeColors) {
+        // These are not used when the colors come from the theme
+        if (!useThemeColors) {
             if (!(equal(scheme.background, this.background) &&
                  equal(scheme.foreground, this.foreground))) {
                      return false;
@@ -187,7 +188,7 @@ ColorScheme[] loadColorSchemes() {
                     catch (Exception e) {
                         errorf(_("File %s is not a color scheme compliant JSON file"), name);
                         error(e.msg);
-                        error(e.info.toString());
+                        if (e.info !is null) error(e.info.toString());
                     }
                 }
             }
@@ -293,4 +294,19 @@ private void parseColor(RGBA rgba, string value) {
     if (value.length == 0)
         return;
     rgba.parse(value);
+}
+
+unittest {
+    // Light and dark variants often only differ in the foreground and background
+    ColorScheme light = new ColorScheme();
+    ColorScheme dark = new ColorScheme();
+    parseColor(light.background, "#FFFFFF");
+    parseColor(dark.background, "#000000");
+    assert(!light.equalColor(dark));
+    assert(findSchemeByColors([light, dark], dark) == 1);
+
+    // They do not matter when the colors of the theme are used
+    light.useThemeColors = true;
+    dark.useThemeColors = true;
+    assert(light.equalColor(dark));
 }

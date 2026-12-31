@@ -57,14 +57,31 @@
     color: @theme_selected_fg_color;
 }
 
+/* Session number and name are shown below the thumbnail in the sidebar */
 .tilix-session-index {
-    background-image: -gtk-gradient(radial, center center, 0, center center, 0.5, to(@theme_fg_color), to(transparent)), -gtk-gradient(radial, center center, 0, center center, 0.5, to(rgba(255, 255, 255, 0.76923)), to(transparent));
-    color: @theme_bg_color;
+    background-color: alpha(@theme_fg_color, 0.12);
+    border-radius: 8px;
+    padding: 0px 7px;
+    font-size: smaller;
+    font-weight: bold;
+}
+
+.tilix-session-terminal-count {
     font-size: smaller;
 }
 
-.tilix-session-index > label {
-  color: @theme_bg_color;
+.tilix-session-thumbnail {
+    box-shadow: 0px 0px 0px 1px @borders;
+}
+
+.tilix-session-notification-count {
+    background-color: @theme_selected_bg_color;
+    color: @theme_selected_fg_color;
+    box-shadow: 0px 1px 2px alpha(black, 0.4);
+    border-radius: 10px;
+    padding: 1px 7px;
+    font-size: smaller;
+    font-weight: bold;
 }
 
 .tilix-session-sidebar {
@@ -87,15 +104,6 @@ revealer.right > scrolledwindow {
     background-image: none;
 }
 
-.tilix-session-name {
-    color: @theme_bg_color;
-    background-color: @theme_fg_color;
-    border-radius: 8px 8px 8px 8px / 50% 50% 50% 50%;
-    padding-left: 8px;
-    padding-right: 8px;
-    font-size: smaller;
-}
-
 /* Remove padding from buttons when in compact mode */
 .compact > .button {
 	padding: 0px;
@@ -106,10 +114,20 @@ revealer.right > scrolledwindow {
 	padding: 0px;
 }
 
+/* Has its own background since it is drawn on top of the thumbnail */
 .tilix-sidebar-close-button {
+    background-color: alpha(@theme_bg_color, 0.85);
+    background-image: none;
+    color: @theme_fg_color;
     border: 0px;
-    padding: 0px;
+    border-radius: 12px;
+    padding: 2px;
     margin: 0px;
+}
+
+.tilix-sidebar-close-button:hover {
+    background-color: @theme_selected_bg_color;
+    color: @theme_selected_fg_color;
 }
 
 .tilix-session-switcher {

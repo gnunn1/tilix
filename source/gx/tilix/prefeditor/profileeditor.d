@@ -328,7 +328,7 @@ protected:
             Button btnSpacingReset = new Button(_("Reset"));
             btnSpacingReset.addOnClicked(delegate(Button) {
                 gsProfile.reset(SETTINGS_PROFILE_CELL_WIDTH_SCALE_KEY);
-                gsProfile.reset(SETTINGS_PROFILE_CELL_WIDTH_SCALE_KEY);
+                gsProfile.reset(SETTINGS_PROFILE_CELL_HEIGHT_SCALE_KEY);
             });
             bSpacing.add(btnSpacingReset);
             grid.attach(bSpacing, 1, row, 1, 1);
@@ -717,7 +717,7 @@ private:
         cbBG.setRgba(parseColor(gsProfile.getString(SETTINGS_PROFILE_BG_COLOR_KEY)));
         // Update Color Palette buttons
         string[] colorValues = gsProfile.getStrv(SETTINGS_PROFILE_PALETTE_COLOR_KEY);
-        for (int i = 0; i < colorValues.length; i++) {
+        for (int i = 0; i < min(colorValues.length, cbPalette.length); i++) {
             cbPalette[i].setRgba(parseColor(colorValues[i]));
         }
         //Cursor Colors
@@ -775,7 +775,6 @@ private:
 
         gColors.attach(cbFG, 4, row, 1, 1);
         gColors.attach(new Label(_("Foreground")), 5, row, 2, 1);
-        cbBG.setTitle(_("Select Foreground Color"));
         row++;
 
         immutable string[8] colors = [_("Black"), _("Red"), _("Green"), _("Orange"), _("Blue"), _("Purple"), _("Turquoise"), _("Grey")];
@@ -812,6 +811,12 @@ private:
             RGBA color;
             cb.getRgba(color);
             string[] colorValues = gsProfile.getStrv(SETTINGS_PROFILE_PALETTE_COLOR_KEY);
+            // Should always be complete but it can be changed with other tools
+            for (size_t i = colorValues.length; i < cbPalette.length; i++) {
+                RGBA current;
+                cbPalette[i].getRgba(current);
+                colorValues ~= rgbaTo16bitHex(current, false, true);
+            }
             colorValues[cast(int) cb.getData(PALETTE_COLOR_INDEX_KEY)] = rgbaTo16bitHex(color, false, true);
             gsProfile.setStrv(SETTINGS_PROFILE_PALETTE_COLOR_KEY, colorValues);
         }
@@ -874,6 +879,7 @@ private:
                 cbScheme.setActive(to!int(schemes.length));
             else
                 cbScheme.setActive(index);
+            btnExport.setSensitive(index < 0);
         } finally {
             Signals.handlerUnblock(cbScheme, schemeOnChangedHandle);
         }
@@ -950,11 +956,14 @@ private:
             fcd.destroy();
 
         string path = buildPath(Util.getUserConfigDir(), APPLICATION_CONFIG_FOLDER, SCHEMES_FOLDER);
-        if (!exists(path)) {
-            mkdirRecurse(path);
+        try {
+            if (!exists(path)) {
+                mkdirRecurse(path);
+            }
+            fcd.setCurrentFolder(path);
+        } catch (Exception e) {
+            error(e);
         }
-
-        fcd.setCurrentFolder(path);
 
         FileFilter ff = new FileFilter();
         ff.addPattern("*.json");
@@ -972,7 +981,11 @@ private:
         if (fcd.run() == ResponseType.OK) {
             string filename = fcd.getFilename();
             ColorScheme scheme = getColorSchemeFromUI();
-            scheme.save(filename);
+            try {
+                scheme.save(filename);
+            } catch (Exception e) {
+                showErrorDialog(cast(Window)this.getToplevel(), e.msg, _("Export Color Scheme"));
+            }
             reload();
         } else {
             return;
@@ -986,8 +999,6 @@ private:
             cbScheme.append(scheme.id, scheme.name);
         }
         cbScheme.append("custom", _("Custom"));
-        import gtk.Main;
-        Main.iterationDo(false);
         initColorSchemeCombo();
     }
 

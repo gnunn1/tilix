@@ -5,12 +5,8 @@
 module gx.tilix.terminal.monitor;
 
 import core.sys.posix.unistd;
-import core.thread;
 
-import std.concurrency;
-import std.datetime;
 import std.experimental.logger;
-import std.parallelism;
 
 import vtec.vtetypes;
 
@@ -18,7 +14,6 @@ import gx.i18n.l10n;
 import gx.gtk.threads;
 
 import gx.tilix.common;
-import gx.tilix.constants;
 import gx.tilix.terminal.activeprocess;
 
 import gx.tilix.application;
@@ -31,75 +26,71 @@ enum MonitorEventType {
 };
 
 /**
- * Class that monitors processes to see if new child processes have been
- * started or finished and raises an event if detected. This class uses
- * a separate thread to monitor the processes and a timeoutDelegate to
- * trigger the actual events to the terminals.
+ * Class that monitors the shells of the terminals to see if the process running
+ * in the foreground has changed and raises an event if so.
+ *
+ * This deliberately does not use a thread. The D garbage collector runs finalizers
+ * on whichever thread happens to trigger a collection, with a second thread that
+ * means GTK widgets get released outside of the main thread which crashes sooner or
+ * later. Polling is cheap enough to do on the main loop since only two small files in
+ * /proc have to be read per terminal rather then having to look at every process.
  */
 class ProcessMonitor {
 private:
-    Tid tid;
-    bool running = false;
 
-    bool fireEvents() {
-        synchronized {
-            foreach(process; processes) {
-                if (process.eventType != MonitorEventType.NONE) {
-                    onChildProcess.emit(process.eventType, process.gpid, process.activePid, process.activeName);
-                    process.eventType = MonitorEventType.NONE;
-                }
-            }
-        }
-        return running;
+    static struct ProcessStatus {
+        pid_t activePid = -1;
+        string activeName;
     }
 
     static ProcessMonitor _instance;
 
+    ProcessStatus[GPid] processes;
+    bool running = false;
+
+    bool checkProcesses() {
+        // Listeners can add or remove processes so iterate over a copy of the keys
+        foreach (gpid; processes.keys) {
+            ProcessStatus* status = gpid in processes;
+            if (status is null) continue;
+
+            pid_t activePid;
+            string activeName;
+            if (!getActiveProcess(gpid, activePid, activeName)) continue;
+            // The name can change without the pid changing when a process calls exec
+            if (activePid == status.activePid && activeName == status.activeName) continue;
+
+            status.activePid = activePid;
+            status.activeName = activeName;
+            onChildProcess.emit(MonitorEventType.STARTED, gpid, activePid, activeName);
+        }
+        running = processes.length > 0;
+        if (!running) trace("Stopped process monitoring");
+        return running;
+    }
+
 public:
-    this() {
-
-    }
-
-    ~this() {
-        stop();
-    }
-
-    void start() {
-        running = true;
-        tid = spawn(&monitorProcesses, SLEEP_CONSTANT_MS, thisTid);
-        threadsAddTimeoutDelegate(SLEEP_CONSTANT_MS, &fireEvents);
-        trace("Started process monitoring");
-    }
-
-    void stop() {
-        if (running) tid.send(true);
-        running = false;
-        trace("Stopped process monitoring");
-    }
 
     /**
      * Add a process for monitoring
      */
     void addProcess(GPid gpid) {
-        synchronized {
-            if (gpid !in processes) {
-                shared ProcessStatus status = new shared(ProcessStatus)(gpid);
-                processes[gpid] = status;
-            }
+        if (gpid !in processes) {
+            processes[gpid] = ProcessStatus.init;
         }
-        if (!running) start();
+        if (!running) {
+            running = true;
+            threadsAddTimeoutDelegate(SLEEP_CONSTANT_MS, &checkProcesses);
+            trace("Started process monitoring");
+        }
     }
 
     /**
      * Remove a process for monitoring
      */
     void removeProcess(GPid gpid) {
-        synchronized {
-            if (gpid in processes) {
-                processes.remove(gpid);
-                if (running && processes.length == 0) stop();
-            }
-        }
+        // Monitoring stops by itself when there is nothing left to monitor
+        processes.remove(gpid);
     }
 
     /**
@@ -121,51 +112,6 @@ public:
 private:
 
 /**
- * Constant used for sleep time between checks.
+ * Constant used for the interval between checks, in milliseconds
  */
 enum SLEEP_CONSTANT_MS = 300;
-
-/**
- * List of processes being monitored.
- */
-shared ProcessStatus[GPid] processes;
-
-void monitorProcesses(int sleep, Tid tid) {
-    bool abort = false;
-    while (!abort) {
-        synchronized {
-            // At this point we have a list of active processes of
-            // all open terminals. We need to get these using shell
-            // PID and will store them to raise events for each terminal.
-            auto activeProcesses = getActiveProcessList();
-            foreach(process; processes) {
-                auto activeProcess  = activeProcesses.get(process.gpid, null);
-                // No need to raise event for same process.
-                if (activeProcess !is null && activeProcess.pid != process.activePid) {
-                    process.activeName = activeProcess.name;
-                    process.activePid = activeProcess.pid;
-                    process.eventType = MonitorEventType.STARTED;
-                }
-            }
-        }
-        receiveTimeout(dur!("msecs")( sleep ),
-                (bool msg) {
-                    if (msg) abort = true;
-                }
-        );
-    }
-}
-
-/**
- * Status of a single process
- */
-shared class ProcessStatus {
-    GPid gpid;
-    pid_t activePid = -1;
-    string activeName = "";
-    MonitorEventType eventType = MonitorEventType.NONE;
-
-    this(GPid gpid) {
-        this.gpid = gpid;
-    }
-}

@@ -4,6 +4,7 @@
  */
 module gx.tilix.terminal.advpaste;
 
+import std.algorithm : max;
 import std.experimental.logger;
 import std.format;
 import std.string;
@@ -101,11 +102,11 @@ private:
 
         //Tabs to Spaces
         Box bTabs = new Box(Orientation.HORIZONTAL, 6);
-        cbTabsToSpaces = new CheckButton(_("Convert spaces to tabs"));
+        cbTabsToSpaces = new CheckButton(_("Convert tabs to spaces"));
         gsSettings.bind(SETTINGS_ADVANCED_PASTE_REPLACE_TABS_KEY, cbTabsToSpaces, "active", GSettingsBindFlags.DEFAULT);
         bTabs.add(cbTabsToSpaces);
 
-        sbTabWidth = new SpinButton(0, 32, 1);
+        sbTabWidth = new SpinButton(1, 32, 1);
         gsSettings.bind(SETTINGS_ADVANCED_PASTE_SPACE_COUNT_KEY, sbTabWidth.getAdjustment(), "value", GSettingsBindFlags.DEFAULT);
         gsSettings.bind(SETTINGS_ADVANCED_PASTE_REPLACE_TABS_KEY, sbTabWidth, "sensitive", GSettingsBindFlags.DEFAULT);
         bTabs.add(sbTabWidth);
@@ -122,7 +123,7 @@ private:
     string transform() {
         string text = buffer.getText();
         if (gsSettings.getBoolean(SETTINGS_ADVANCED_PASTE_REPLACE_TABS_KEY)) {
-            text = text.detab(gsSettings.getInt(SETTINGS_ADVANCED_PASTE_SPACE_COUNT_KEY));
+            text = text.detab(max(1, gsSettings.getInt(SETTINGS_ADVANCED_PASTE_SPACE_COUNT_KEY)));
         }
         if (gsSettings.getBoolean(SETTINGS_ADVANCED_PASTE_REPLACE_CRLF_KEY)) {
             text = text.replace("\r\n", "\n");

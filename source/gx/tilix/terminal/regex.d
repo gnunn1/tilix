@@ -155,13 +155,40 @@ enum REGEX_NEWS_MAN = "(?i:news:|man:|info:)[-[:alnum:]\\Q^_{|}~!\"#$%&'()*+,./;
  * from Regex match. The token $0 matches the whole match
  * whereas $1..$x are replaced with appropriate group match
  */
- string replaceMatchTokens(string tokenizedText, string[] matches) {
-     string result = tokenizedText;
-     foreach(i, match; matches) {
-        result = result.replace("$" ~ to!string(i - 1), match);
-     }
-     return result;
- }
+string replaceMatchTokens(string tokenizedText, string[] matches) {
+    import std.ascii : isDigit;
+
+    // The text is processed in one go so that a token which occurs in the text of one of the matches, that's
+    // output of a program after all, is not replaced as well and $1 is not mistaken for the start of $10
+    string result;
+    size_t i = 0;
+    while (i < tokenizedText.length) {
+        size_t end = i + 1;
+        if (tokenizedText[i] == '$') {
+            while (end < tokenizedText.length && end - i < 6 && isDigit(tokenizedText[end])) end++;
+        }
+        if (end - i > 1) {
+            // Note that the first two items in the array are both the whole match
+            size_t index = to!size_t(tokenizedText[i + 1 .. end]) + 1;
+            // Leave tokens for which there is no group
+            result ~= index < matches.length ? matches[index] : tokenizedText[i .. end];
+        } else {
+            result ~= tokenizedText[i];
+        }
+        i = end;
+    }
+    return result;
+}
+
+unittest {
+    string[] matches = ["ab", "ab", "a", "b"];
+    assert(replaceMatchTokens("echo $0 $1-$2", matches) == "echo ab a-b");
+    assert(replaceMatchTokens("$3 $", matches) == "$3 $");
+    assert(replaceMatchTokens("$1", ["$2x", "$2x", "$2", "x"]) == "$2");
+    string[] many = ["m", "m"];
+    foreach (i; 1 .. 12) many ~= "g" ~ to!string(i);
+    assert(replaceMatchTokens("$1 $11", many) == "g1 g11");
+}
 
 /**
  * Struct used to track matches in terminal for cases like context menu

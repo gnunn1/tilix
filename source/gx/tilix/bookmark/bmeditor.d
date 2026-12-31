@@ -104,7 +104,9 @@ private:
         // Adding a new bookmark or editing one?
         if (mode == BookmarkEditorMode.EDIT) {
             // Add only the editor we need to edit this one bookmark
-            stEditors.addTitled(createTypeEditor(bm.type, bm), to!string(bm.type), bmMgr.localize(bm.type));
+            BaseEditor be = createTypeEditor(bm.type, bm);
+            be.onValidChanged.connect(&validateChanged);
+            stEditors.addTitled(be, to!string(bm.type), bmMgr.localize(bm.type));
         } else {
             //Add all editors
             foreach(bt; EnumMembers!BookmarkType) {
@@ -293,6 +295,9 @@ public:
 
         fcbPath = new FileChooserButton(_("Select Path"), FileChooserAction.SELECT_FOLDER);
         fcbPath.setHexpand(true);
+        fcbPath.addOnFileSet(delegate(FileChooserButton) {
+            onValidChanged.emit(this, validate);
+        });
         fcbPath.setFilename(Util.getHomeDir());
         attach(fcbPath, 1, row, 1, 1);
         row++;
@@ -456,6 +461,7 @@ public:
         super.update(bm);
         RemoteBookmark rb = cast(RemoteBookmark) bm;
         if (rb !is null) {
+            rb.protocolType = to!ProtocolType(cbProtocol.getActiveId());
             rb.host = eHost.getText();
             rb.port = sPort.getValueAsInt();
             rb.user = eUser.getText();

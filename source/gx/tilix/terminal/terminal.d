@@ -14,7 +14,7 @@ import core.sys.posix.unistd;
 import std.algorithm;
 import std.array;
 import std.conv;
-import std.concurrency;
+
 import std.csv;
 import std.datetime;
 import std.exception;
@@ -32,6 +32,7 @@ import std.typecons;
 import std.uuid;
 
 import cairo.Context;
+import cairo.Surface;
 
 import gdk.Atom;
 import gdk.DragContext;
@@ -125,6 +126,7 @@ import gx.gtk.color;
 import gx.gtk.clipboard;
 import gx.gtk.dialog;
 import gx.gtk.resource;
+import gx.gtk.threads;
 import gx.gtk.util;
 import gx.gtk.vte;
 import gx.i18n.l10n;
@@ -297,6 +299,9 @@ private:
     bool deferShowBell;
     uint timeoutID;
 
+    // Incremented whenever something changes that is visible in a thumbnail
+    ulong _contentVersion;
+
     // Track when the last activity was
     long lastActivity;
     long silenceThreshold;
@@ -365,9 +370,13 @@ private:
         mbTitle.setFocusOnClick(false);
         mbTitle.setPopover(createPopover(mbTitle));
         mbTitle.addOnButtonPress(delegate(Event e, Widget w) {
-            buildProfileMenu();
-            buildEncodingMenu();
+            buildTitleMenu();
             return false;
+        });
+        mbTitle.addOnToggled(delegate(ToggleButton) {
+            // Opened with the keyboard instead of the mouse
+            if (mbTitle.getActive() && !titleMenuCurrent) buildTitleMenu();
+            titleMenuCurrent = false;
         });
 
         mbTitle.add(bTitleLabel);
@@ -434,6 +443,7 @@ private:
                 && event.button.y <= childY + mbTitle.getAllocatedHeight()) {
                 return false;
             }
+            if (vte is null) return false;
             if (event.getEventType() == EventType.DOUBLE_BUTTON_PRESS && event.button.button == MouseButton.PRIMARY) {
                 toggleMaximize();
             } else if (event.getEventType() == EventType.BUTTON_PRESS) {
@@ -447,6 +457,23 @@ private:
             return false;
         });
         return evtTitle;
+    }
+
+    // The popover menu of the title, only created when it is used since most of them never are
+    GMenu titleMenu;
+    // Whether the menu has been updated for the click that is being processed
+    bool titleMenuCurrent;
+
+    void buildTitleMenu() {
+        if (vte is null) return;
+        buildProfileMenu();
+        buildEncodingMenu();
+        if (titleMenu is null) {
+            titleMenu = new GMenu();
+            createPopoverMenuItems(titleMenu);
+            mbTitle.getPopover().bindModel(titleMenu, null);
+        }
+        titleMenuCurrent = true;
     }
 
     //Dynamically build the menus for selecting a profile
@@ -717,6 +744,7 @@ private:
                 pdm.showAll();
                 if (pdm.run() == ResponseType.APPLY) {
                     string password = pdm.password;
+                    if (password.length == 0 || vte is null) return;
                     vte.feedChild(password);
                     static if (!USE_COMMIT_SYNCHRONIZATION) {
                         if (isSynchronizedInput()) {
@@ -804,19 +832,14 @@ private:
      * Creates the terminal pane popover
      */
     Popover createPopover(Widget parent) {
-        GMenu model = new GMenu();
-
-        createPopoverMenuItems(model);
-
         Popover pm = new Popover(parent);
         // Force VTE to redraw on showing/hiding of popover if dimUnfocused is active
         pm.addOnMap(delegate(Widget) {
-           if (dimPercent > 0) vte.queueDraw();
+           if (vte !is null && dimPercent > 0) vte.queueDraw();
         });
         pm.addOnUnmap(delegate(Widget) {
-           if (dimPercent > 0) vte.queueDraw();
+           if (vte !is null && dimPercent > 0) vte.queueDraw();
         });
-        pm.bindModel(model, null);
         return pm;
     }
 
@@ -905,7 +928,9 @@ private:
         }
         //Event handlers
         vteHandlers ~= vte.addOnChildExited(&onTerminalChildExited);
-        vte.addOnBell(delegate(VTE) {
+        vteHandlers ~= vte.addOnBell(delegate(VTE) {
+            if (vte is null) return;
+
             // Originally planned on not showing bell when window is not active but too many edge cases
             // like window is active in different monitor, window is visible but not active, just a message
             // to deal with IMHO. Notifications right solution for that
@@ -950,6 +975,7 @@ private:
             }
         });
         vteHandlers ~= vte.addOnContentsChanged(delegate(VTE) {
+            _contentVersion++;
             if (vte is null) return;
 
             // VTE configuration problem, Issue #34
@@ -1097,12 +1123,13 @@ private:
         pmContext.setPosition(PositionType.BOTTOM);
         // Force VTE to redraw on showing/hiding of popover if dimUnfocused is active
         pmContext.addOnMap(delegate(Widget) {
-           if (dimPercent > 0) vte.queueDraw();
+           if (vte !is null && dimPercent > 0) vte.queueDraw();
         });
         pmContext.addOnUnmap(delegate(Widget) {
-           if (dimPercent > 0) vte.queueDraw();
+           if (vte !is null && dimPercent > 0) vte.queueDraw();
         });
         pmContext.addOnClosed(delegate(Popover) {
+            if (vte is null) return;
             // See #305 for more info on why this is here
             saCopy.setEnabled(true);
             if (saCopyAsHtml !is null) {
@@ -1129,6 +1156,18 @@ private:
             sw.setPropagateNaturalHeight(true);
             sw.setPropagateNaturalWidth(true);
             sw.getVadjustment().addOnValueChanged(&updateNewOutputIndicator);
+            // GTK 3 does not disconnect the overlay scrollbar from the adjustment when a scrolled window is unrealized, this
+            // happens every time the terminal gets a new parent such as when the terminal next to it is closed. The VTE keeps
+            // updating the adjustment which then results in errors for a scrollbar that isn't there. Continue with
+            // a new adjustment instead, that leaves the connection behind on the old one.
+            sw.addOnUnrealize(delegate(Widget) {
+                if (vte is null) return;
+                Adjustment old = sw.getVadjustment();
+                Adjustment adjustment = new Adjustment(old.getValue(), old.getLower(), old.getUpper(),
+                                                       old.getStepIncrement(), old.getPageIncrement(), old.getPageSize());
+                adjustment.addOnValueChanged(&updateNewOutputIndicator);
+                sw.setVadjustment(adjustment);
+            }, ConnectFlags.AFTER);
             terminalOverlay.add(sw);
         } else {
             terminalOverlay.add(vte);
@@ -1204,24 +1243,26 @@ private:
                 spBell.start();
                 if (timeoutID > 0) {
                     g_source_remove(timeoutID);
-                    timeoutID = 0;
                 }
-                timeoutID = g_timeout_add(5000, cast(GSourceFunc)&timeoutCallback, cast(void*)this);
+                timeoutID = threadsAddTimeoutDelegate(BELL_DURATION_MS, &hideBell);
             }
             bellStart = Clock.currStdTime();
         }
     }
 
-	extern(C) static bool timeoutCallback(Terminal terminal) {
-        tracef("Current Time=%d, bellstart=%d, expired=%d", Clock.currStdTime(), terminal.bellStart, (terminal.bellStart + 5 * 1000 * 1000));
-        if (Clock.currStdTime() >= terminal.bellStart + (5 * 1000 * 1000)) {
-            trace("Timer expired, hiding Bell");
-            terminal.spBell.stop();
-            terminal.spBell.hide();
-            terminal.timeoutID = 0;
-            return false;
-        }
-        return true;
+    enum BELL_DURATION_MS = 5000;
+
+    /**
+     * Hides the bell again, called repeatedly until no bell occurred for a while
+     */
+    bool hideBell() {
+        // Clock uses hecto-nanoseconds
+        if (Clock.currStdTime() < bellStart + (cast(long) BELL_DURATION_MS * 10_000)) return true;
+        trace("Timer expired, hiding Bell");
+        spBell.stop();
+        spBell.hide();
+        timeoutID = 0;
+        return false;
     }
 
     /**
@@ -1251,6 +1292,7 @@ private:
      * Updates things that depend on the calculated text
      */
     void updateDisplayText() {
+        if (vte is null) return;
         updateTitle();
         updateBadge();
     }
@@ -1276,6 +1318,7 @@ private:
         if (title != lastTitle) {
             lblTitle.setMarkup(title);
             lastTitle = title;
+            _contentVersion++;
         }
         // Need to always emit title since other titles could be tracking variables that terminal isn't
         // The session checks whether this terminal is focused before passing it onto the window so it
@@ -1670,9 +1713,9 @@ private:
      */
     void processTrigger(TerminalTrigger trigger, string[] groups) {
 
-        string[string] getParameters(string triggerParameters) {
+        string[string] getParameters(string text) {
             string[string] result;
-            foreach (parameter; split(replaceMatchTokens(triggerParameters, groups), ";")) {
+            foreach (parameter; split(replaceMatchTokens(text, groups), ";")) {
                 string[] pair = split(parameter, "=");
                 if (pair.length == 2) {
                     result[pair[0].strip()] = pair[1].strip();
@@ -1681,12 +1724,13 @@ private:
             return result;
         }
 
-        // replace various variable tokens in parameters, i.e. ${rows}, ${title}, etc
-        trigger.parameters = replaceVariables(trigger.parameters);
+        // replace various variable tokens in parameters, i.e. ${rows}, ${title}, etc. Note that the trigger itself
+        // must not be modified, otherwise the values from the first match would be used forever
+        string triggerParameters = replaceVariables(trigger.parameters);
 
         final switch (trigger.action) {
             case TriggerAction.UPDATE_STATE:
-                string[string] parameters = getParameters(trigger.parameters);
+                string[string] parameters = getParameters(triggerParameters);
                 bool update = false;
                 foreach (variable; EnumMembers!(GlobalTerminalState.StateVariable)) {
                     if (variable in parameters) {
@@ -1701,26 +1745,32 @@ private:
                 }
                 break;
             case TriggerAction.EXECUTE_COMMAND:
-                spawnShell(replaceMatchTokens(trigger.parameters, groups));
+                string command = replaceMatchTokens(triggerParameters, groups);
+                static if (__traits(hasMember, Config, "detached")) {
+                    // Nothing waits for the process so without this it turns into a zombie when it exits
+                    spawnShell(command, null, Config.detached);
+                } else {
+                    spawnShell(command);
+                }
                 break;
             case TriggerAction.SEND_NOTIFICATION:
-                string[string] parameters = getParameters(trigger.parameters);
+                string[string] parameters = getParameters(triggerParameters);
                 tracef("Parameters count: %d", parameters.length);
                 string title = _("Tilix Custom Notification");
                 string _body;
                 if ("title" in parameters) title = parameters["title"];
                 if ("body" in parameters) _body = parameters["body"];
-                else _body = replaceMatchTokens(trigger.parameters, groups);
-                if (!hasFocus()) {
+                else _body = replaceMatchTokens(triggerParameters, groups);
+                if (!vte.hasFocus()) {
                     notifyProcessNotification(title, _body, uuid);
                 }
                 break;
             case TriggerAction.UPDATE_BADGE:
-                _overrideBadge = replaceMatchTokens(trigger.parameters, groups);
+                _overrideBadge = replaceMatchTokens(triggerParameters, groups);
                 updateBadge();
                 break;
             case TriggerAction.UPDATE_TITLE:
-                _overrideTitle = replaceMatchTokens(trigger.parameters, groups);
+                _overrideTitle = replaceMatchTokens(triggerParameters, groups);
                 updateTitle();
                 break;
             case TriggerAction.PLAY_BELL:
@@ -1729,7 +1779,7 @@ private:
                 }
                 break;
             case TriggerAction.SEND_TEXT:
-                string value = replaceMatchTokens(trigger.parameters, groups);
+                string value = replaceMatchTokens(triggerParameters, groups);
                 vte.feedChild(value);
                 break;
             case TriggerAction.INSERT_PASSWORD:
@@ -1740,7 +1790,7 @@ private:
                 }
                 break;
             case TriggerAction.RUN_PROCESS:
-                string process = replaceMatchTokens(trigger.parameters, groups);
+                string process = replaceMatchTokens(triggerParameters, groups);
                 auto response = executeShell(process);
                 vte.feedChild(response.output);
                 break;
@@ -1766,6 +1816,12 @@ private:
         return false;
     }
 
+    // Used to detect a process that keeps on exiting immediately, times are in hecto-nanoseconds
+    enum long QUICK_EXIT_TIME = 10_000_000;
+    enum MAX_QUICK_EXITS = 3;
+    long spawnTime;
+    uint quickExits;
+
     /**
      * Triggered when the terminal signals the child process has exited
      */
@@ -1779,6 +1835,12 @@ private:
 
         switch (gsProfile.getString(SETTINGS_PROFILE_EXIT_ACTION_KEY)) {
         case SETTINGS_PROFILE_EXIT_ACTION_RESTART_VALUE:
+            // A command that can't run exits right away, prevent it from being restarted in an endless loop
+            quickExits = (Clock.currStdTime() - spawnTime < QUICK_EXIT_TIME) ? quickExits + 1 : 0;
+            if (quickExits >= MAX_QUICK_EXITS) {
+                quickExits = 0;
+                goto case SETTINGS_PROFILE_EXIT_ACTION_HOLD_VALUE;
+            }
             spawnTerminalProcess(gst.initialCWD, _overrideCommand);
             return;
         case SETTINGS_PROFILE_EXIT_ACTION_CLOSE_VALUE:
@@ -2231,6 +2293,9 @@ private:
     void applyPreference(string key) {
         if (vte is null) return;
 
+        // Many of these change how the terminal looks
+        _contentVersion++;
+
         switch (key) {
         case SETTINGS_PROFILE_TERMINAL_BELL_KEY:
             string value = gsProfile.getString(SETTINGS_PROFILE_TERMINAL_BELL_KEY);
@@ -2259,6 +2324,7 @@ private:
             vteBG.alpha = to!double(100 - gsProfile.getInt(SETTINGS_PROFILE_BG_TRANSPARENCY_KEY)) / 100.0;
             string[] colors = gsProfile.getStrv(SETTINGS_PROFILE_PALETTE_COLOR_KEY);
             foreach (i, color; colors) {
+                if (i >= vtePalette.length) break;
                 if (!vtePalette[i].parse(color)) {
                     trace("Parsing color failed " ~ colors[i]);
                 }
@@ -2677,6 +2743,8 @@ private:
                 errorf("\tenv %d=%s", i, env);
         }
 
+        if (vte is null) return;
+        spawnTime = Clock.currStdTime();
         tracef("workingDir parameter=%s", workingDir);
         tracef("command parameter=%s", command);
 
@@ -2784,7 +2852,7 @@ private:
             outputError(msg, workingDir, args, envv);
             showInfoBarMessage(msg);
         }
-        vte.grabFocus();
+        focusTerminal();
     }
 
     enum O_CLOEXEC = 0x80000;
@@ -2845,6 +2913,12 @@ private:
             }
 
             int[] pty_slaves;
+            // The file descriptors are duplicated when they are sent
+            scope(exit) {
+                foreach(fd; pty_slaves) {
+                    if (fd >= 0) core.sys.posix.unistd.close(fd);
+                }
+            }
             pty_slaves ~= open(ptsname(pty_master), O_RDWR | O_CLOEXEC);
             if (pty_slaves[0] < 0) {
                 warning("Failed opening slave pseudoterminal device");
@@ -2906,12 +2980,12 @@ private:
         }
         GVariantBuilder envBuilder = new GVariantBuilder(new GVariantType("a{ss}"));
         foreach(env; envv) {
-            string[] envPair = env.split("=");
-            tracef("Adding env var %s=%s", envPair[0], envPair[1]);
-            if (envPair.length ==2) {
-                GVariant pair = new GVariant(new GVariant(envPair[0]), new GVariant(envPair[1]));
-                envBuilder.addValue(pair);
-            }
+            // Only split on the first one, the value itself can contain an equals sign too
+            ptrdiff_t pos = env.indexOf('=');
+            if (pos <= 0) continue;
+            tracef("Adding env var %s", env);
+            GVariant pair = new GVariant(new GVariant(env[0 .. pos]), new GVariant(env[pos + 1 .. $]));
+            envBuilder.addValue(pair);
         }
 
         import gtkc.glib: g_variant_new;
@@ -2961,7 +3035,6 @@ private:
             }
 
             GC.removeRoot(cast(void*)args);
-            warning("**********COLLECT**********");
             GC.collect();
         }
     }
@@ -3058,7 +3131,7 @@ private:
         string[] args = [format("%s/bin/tilix-flatpak-toolbox", hostRoot), command, arg];
 
         Pipe output = pipe();
-        scope(exit) pipe.close();
+        scope(exit) output.close();
 
         int gpid, status = -1;
 
@@ -3109,7 +3182,7 @@ private:
                     string user = gsProxyScheme.getString("authentication-user");
                     string pw = gsProxyScheme.getString("authentication-password");
                     if (user.length > 0) {
-                        value = value ~ "@" ~ user;
+                        value = value ~ user;
                         if (pw.length > 0) {
                             value = value ~ ":" ~ pw;
                         }
@@ -3148,11 +3221,6 @@ private:
 
     DragInfo dragInfo = DragInfo(false, DragQuadrant.LEFT);
     bool isRootWindow = false;
-    static if (USE_PIXBUF_DND) {
-        Pixbuf dragImage;
-    } else {
-        Window dragImage;
-    }
 
     /**
      * Sets up the DND by registering the TargetEntry objects as source and destinations
@@ -3181,18 +3249,18 @@ private:
         addOnDragEnd(&onTitleDragEnd, ConnectFlags.AFTER);
 
         //VTE Drop events
-        vte.addOnDragDataReceived(&onVTEDragDataReceived);
-        vte.addOnDragMotion(&onVTEDragMotion);
-        vte.addOnDragLeave(&onVTEDragLeave);
+        vteHandlers ~= vte.addOnDragDataReceived(&onVTEDragDataReceived);
+        vteHandlers ~= vte.addOnDragMotion(&onVTEDragMotion);
+        vteHandlers ~= vte.addOnDragLeave(&onVTEDragLeave);
 
         if (checkVTEVersion(VTE_VERSION_BACKGROUND_OPERATOR)) {
             vte.setClearBackground(false);
         }
         //TODO - Figure out why this is causing issues, see #545
         if (isVTEBackgroundDrawEnabled()) {
-            vte.addOnDraw(&onVTEDrawBadge);
+            vteHandlers ~= vte.addOnDraw(&onVTEDrawBadge);
         }
-        vte.addOnDraw(&onVTEDraw, ConnectFlags.AFTER);
+        vteHandlers ~= vte.addOnDraw(&onVTEDraw, ConnectFlags.AFTER);
 
         trace("Drag and drop completed");
     }
@@ -3215,47 +3283,41 @@ private:
         data.set(intern(VTE_DND, false), 8, buffer);
     }
 
+    /// Size of the drag icon relative to the terminal
+    enum DRAG_ICON_FACTOR = 0.20;
+    enum DRAG_ICON_OPACITY = 0.85;
+
     /**
-     * Begin the drag operation from the use dragging the title bar, renders the
-     * terminal image into a scaled Pixbuf to use as the drag icon.
+     * Begin the drag operation from the use dragging the title bar, renders a scaled
+     * image of the terminal to use as the drag icon.
      *
-     * Cribbed idea from Terminator, my original implementation worked
-     * but had an issue in Fedora 23 potentially due to a Cario bug,
-     * see Issue #19
-     *
-     * TODO - Add some transparency
+     * GTK owns the window that shows the icon and it will always get rid of it when the drag
+     * ends. Do not use a window of our own for this and never run the main loop in here, if the mouse
+     * button is released before this handler returns the window would be left on the screen forever.
      */
     void onTitleDragBegin(DragContext dc, Widget widget) {
         trace("Title Drag begin");
         isRootWindow = false;
-        if (dragImage !is null) {
-            trace("*** Destroying the previous dragImage");
-            dragImage.destroy();
-            dragImage = null;
-        }
-        static if (USE_PIXBUF_DND) {
-            dragImage = getWidgetImage(this, 0.20);
-            DragAndDrop.dragSetIconPixbuf(dc, dragImage, 0, 0);
-        } else {
-            Image image = new Image(getWidgetImage(this, 0.20));
-            image.show();
-            dragImage = new Window(GtkWindowType.POPUP);
-            dragImage.add(image);
-            DragAndDrop.dragSetIconWidget(dc, dragImage, 0, 0);
-        }
+        int width = max(1, to!int(getAllocatedWidth() * DRAG_ICON_FACTOR));
+        int height = max(1, to!int(getAllocatedHeight() * DRAG_ICON_FACTOR));
+        Surface surface = createSurfaceForWidget(this, width, height, true);
+        scope(exit) surface.destroy();
+        Context cr = Context.create(surface);
+        cr.scale(DRAG_ICON_FACTOR, DRAG_ICON_FACTOR);
+        cr.pushGroup();
+        drawThumbnail(cr);
+        cr.popGroupToSource();
+        cr.paintWithAlpha(DRAG_ICON_OPACITY);
+        cr.destroy();
+        DragAndDrop.dragSetIconSurface(dc, surface);
     }
 
     void onTitleDragEnd(DragContext dc, Widget widget) {
         trace("Title drag end");
-        if (isRootWindow) {
+        if (isRootWindow && vte !is null) {
             detachTerminalOnDrop(dc);
         }
-        trace("*** Destroying dragImage");
         isRootWindow = false;
-        if (dragImage !is null) {
-            dragImage.destroy();
-            dragImage = null;
-        }
         // Under Wayland needed to fix cursor sticking due to
         // GtkD holding reference to GTK DragReference
         dc.destroy();
@@ -3266,13 +3328,12 @@ private:
      */
     bool onTitleDragFailed(DragContext dc, GtkDragResult dr, Widget widget) {
         trace("Drag Failed with ", dr);
-        scope(exit) {
-            isRootWindow = false;
-            if (dragImage !is null) {
-                dragImage.destroy();
-                dragImage = null;
-            }
-        }
+        isRootWindow = false;
+        // Only dropping the terminal somewhere outside of a window detaches it, the user pressing escape
+        // or some other application taking over the mouse does not
+        if (dr != GtkDragResult.NO_TARGET || vte is null) return false;
+        // The mouse moved a bit while clicking on the title
+        if (isPointerOver(this, dc.getDevice())) return false;
         //Only allow detach if whole hierarchy agrees (application, window, session)
         if (notifyIsActionAllowed(ActionType.DETACH_TERMINAL)) {
             if (detachTerminalOnDrop(dc)) return true;
@@ -3309,7 +3370,7 @@ private:
 
     bool isSourceAndDestEqual(DragContext dc, Terminal dest) {
         Terminal dragTerminal = getDragTerminal(dc);
-        return (dragTerminal.uuid == _terminalUUID);
+        return dragTerminal !is null && dragTerminal.uuid == _terminalUUID;
     }
 
     /**
@@ -3393,9 +3454,19 @@ private:
     }
 
     /**
+     * Extracts the UUID set when the drag started, it's null terminated. Returns null if there is no data
+     * which happens when the source disappeared, for example because the process in the terminal exited.
+     */
+    string getDroppedUUID(SelectionData data) {
+        if (data.getLength() <= 1) return null;
+        return data.getDataWithLength()[0 .. $ - 1].idup;
+    }
+
+    /**
      * Called when the drag operation ends and a drop occurred
      */
     void onVTEDragDataReceived(DragContext dc, int x, int y, SelectionData data, uint info, uint time, Widget widget) {
+        if (vte is null) return;
         trace("Drag data received for " ~ to!string(info));
         final switch (info) {
         case DropTargets.URILIST:
@@ -3412,6 +3483,8 @@ private:
                         string hostname;
                         filename = URI.filenameFromUri(uri, hostname);
                     }
+                    // Not every URI is a file
+                    if (filename.length == 0) filename = uri;
                     string quoted = ShellUtils.shellQuote(filename) ~ " ";
                     vte.feedChild(quoted);
                 }
@@ -3425,11 +3498,11 @@ private:
             }
             break;
         case DropTargets.COLOR:
+            // Four 16 bit values: red, green, blue and alpha
             if (data.getLength() != 8) return;
-            char[] colors = data.getDataWithLength();
-            string hexColor = format("#%02X%02X%02X", colors[0], colors[1], colors[2]);
+            ushort[] colors = cast(ushort[]) data.getDataWithLength()[0 .. 8];
+            string hexColor = format("#%02X%02X%02X", colors[0] >> 8, colors[1] >> 8, colors[2] >> 8);
             trace("Hex Color " ~ hexColor);
-            tracef("Red=%d,Green=%d,Blue=%d,Alpha=%d", colors[0], colors[1], colors[2], colors[3]);
             gsProfile.setString(SETTINGS_PROFILE_BG_COLOR_KEY, hexColor);
             applyPreference(SETTINGS_PROFILE_BG_COLOR_KEY);
             break;
@@ -3437,14 +3510,16 @@ private:
             //Don't allow drop on the same terminal
             if (isSourceAndDestEqual(dc, this) || terminalWindowState == TerminalWindowState.MAXIMIZED)
                 return;
-            string uuid = to!string(data.getDataWithLength()[0 .. $ - 1]);
+            string uuid = getDroppedUUID(data);
+            if (uuid.length == 0) return;
             DragQuadrant dq = getDragQuadrant(x, y, vte);
             tracef("Receiving Terminal %s, Dropped terminal %s, x=%d, y=%d, dq=%d", _terminalUUID, uuid, x, y, dq);
             notifyTerminalRequestMove(uuid, this, dq);
             dragInfo = DragInfo(false, dq);
             break;
         case DropTargets.SESSION:
-            string uuid = to!string(data.getDataWithLength()[0 .. $ - 1]);
+            string uuid = getDroppedUUID(data);
+            if (uuid.length == 0) return;
             notifySessionRequestAttach(uuid);
             break;
         }
@@ -3595,6 +3670,70 @@ private:
     }
 
 
+    /**
+     * Draws one of the widgets of the terminal at the position it has within the terminal
+     */
+    void drawChildWidget(Widget child, Context cr) {
+        int x, y;
+        if (!child.getVisible() || !child.translateCoordinates(this, 0, 0, x, y)) return;
+        cr.save();
+        scope(exit) cr.restore();
+        cr.translate(x, y);
+        cr.rectangle(0, 0, child.getAllocatedWidth(), child.getAllocatedHeight());
+        cr.clip();
+        drawWidget(child, cr);
+    }
+
+public:
+
+    /**
+     * Whether the terminal has everything that it needs to be drawn
+     */
+    bool canDrawThumbnail() {
+        return vte !is null && vte.getRealized() && vte.getAllocatedWidth() > 1;
+    }
+
+    /**
+     * Allocates the resources needed for drawing a terminal which has not been shown yet
+     */
+    void prepareThumbnail() {
+        if (vte is null) return;
+        if (!vte.getRealized()) vte.realize();
+        if (bTitle.getVisible() && !lblTitle.getRealized()) lblTitle.realize();
+    }
+
+    /**
+     * Draws the terminal in its current state, this also works when the terminal is not on the screen because
+     * a different session is active. It draws directly from the terminal's buffer so it's fast enough to be
+     * used for a large number of terminals.
+     *
+     * Nothing is drawn if the terminal hasn't been realized yet.
+     */
+    void drawThumbnail(Context cr) {
+        if (vte is null || !vte.getRealized()) return;
+        if (bTitle.getVisible()) {
+            // A box doesn't draw its children when it isn't mapped
+            drawChildWidget(bTitle, cr);
+            if (!bTitle.getMapped()) drawChildWidget(lblTitle, cr);
+        }
+        // Group is needed since the background is drawn by replacing what is there already, when
+        // the terminal is transparent whatever is below it needs to be preserved.
+        cr.pushGroup();
+        drawChildWidget(vte, cr);
+        cr.popGroupToSource();
+        cr.paint();
+    }
+
+    /**
+     * Changes every time that something visible in the terminal changes, used to
+     * determine if a thumbnail is still up to date.
+     */
+    @property ulong contentVersion() {
+        return _contentVersion;
+    }
+
+private:
+
     enum STROKE_WIDTH = 4;
 
     //Draw the drag hint if dragging is occurring
@@ -3678,8 +3817,9 @@ private:
             fcd.setDoOverwriteConfirmation(true);
             fcd.setDefaultResponse(ResponseType.OK);
             if (outputFilename.length == 0) {
-            } else {
                 fcd.setCurrentName("output.txt");
+            } else {
+                fcd.setFilename(outputFilename);
             }
 
             if (fcd.run() == ResponseType.OK) {
@@ -3707,7 +3847,7 @@ private:
 // Process monitoring
 private:
     void childProcessEvent(MonitorEventType eventType, GPid process, pid_t child, string name) {
-        if (process == gpid) {
+        if (vte !is null && process == gpid) {
             activeProcessName = name;
             updateDisplayText();
         }
@@ -3841,15 +3981,23 @@ public:
      * called multiple times with no ill effect.
      */
     void finalizeTerminal() {
-        // Disconnect all the VTE handlers, check for null since this
-        // method can be called multiple times
-        if (vte !is null) {
-            foreach(handler; vteHandlers) {
-                if (handler > 0) {
-                    Signals.handlerDisconnect(vte, handler);
-                    handler = 0;
-                }
+        if (vte is null) return;
+
+        // Set the reference to null first, the statements below can trigger all kinds of
+        // events and vte being null is how handlers know the terminal is gone
+        ExtendedVTE oldVTE = vte;
+        vte = null;
+
+        // Disconnect all the VTE handlers
+        foreach(handler; vteHandlers) {
+            if (handler > 0) {
+                Signals.handlerDisconnect(oldVTE, handler);
             }
+        }
+        vteHandlers.length = 0;
+        if (_commitHandlerId > 0) {
+            Signals.handlerDisconnect(oldVTE, _commitHandlerId);
+            _commitHandlerId = 0;
         }
         if (tilix.processMonitor) {
             ProcessMonitor.instance.onChildProcess.disconnect(&childProcessEvent);
@@ -3861,6 +4009,17 @@ public:
             g_source_remove(timeoutID);
             timeoutID = 0;
         }
+
+        // Settings keep calling the handlers for as long as they exist, even when there is no
+        // terminal left to apply the changes to
+        foreach (settings; [gsProfile, gsShortcuts, gsDesktop, gsSettings]) {
+            settings.destroy();
+        }
+        gsProfile = null;
+        gsShortcuts = null;
+        gsDesktop = null;
+        gsSettings = null;
+
         if (sagTerminalActions !is null) {
             sagTerminalActions.destroy();
             sagTerminalActions = null;
@@ -3873,15 +4032,35 @@ public:
             rFind = null;
         }
 
-        if (vte !is null && !inDestruction()) {
+        // The popover isn't a child of any of the widgets of the terminal so nothing else destroys it. That would leave it to the
+        // garbage collector, if the popover is still visible at that point it emits signals while being released. Calling
+        // D code in the middle of a collection is fatal and takes down the whole application.
+        if (pmContext !is null) {
+            pmContext.destroy();
+            pmContext = null;
+        }
+
+        // The VTE is destroyed a little later than the rest of the terminal, see below. Give it an adjustment
+        // of its own until then so it no longer updates the scrollbar.
+        oldVTE.setVadjustment(new Adjustment(0, 0, 0, 0, 0, 0));
+
+        if (!inDestruction()) {
             //Workaround for #589
             import gtk.Bin;
-            Bin bin = cast(Bin)vte.getParent();
+            Bin bin = cast(Bin) oldVTE.getParent();
             if (bin !is null) {
-                bin.remove(vte);
+                bin.remove(oldVTE);
             }
         }
-        vte = null;
+
+        // Release the memory used by the VTE, this can be quite a lot, instead of waiting for a garbage collection. It's
+        // done later since this method can be called from within one of the event handlers of the VTE.
+        threadsAddIdleDelegate(delegate() {
+            oldVTE.destroy();
+            object.destroy(oldVTE);
+            return false;
+        });
+        tilix.scheduleCleanup();
     }
 
     /**
@@ -3908,12 +4087,11 @@ public:
                 ProcessMonitor.instance.removeProcess(gpid);
             }
 
-            try {
-                kill(gpid, SIGHUP);
+            if (kill(gpid, SIGHUP) != 0) {
+                tracef("Could not signal terminal child process %d, it has probably exited already", gpid);
             }
-            catch (ProcessException pe) {
-                error("Error when stopping terminal child process:\n\t" ~ pe.msg);
-            }
+            // The pid can be reused by the system, never signal it twice
+            gpid = 0;
         }
     }
 
@@ -3921,8 +4099,23 @@ public:
      * Requests the terminal be focused
      */
     void focusTerminal() {
+        if (vte is null || isInBackground()) return;
         trace("Terminal grabbing focus");
         vte.grabFocus();
+    }
+
+    /**
+     * Whether the terminal is part of a session, or a page within the session, that isn't the visible
+     * one. If such a terminal would get the focus everything the user types goes to a terminal that can't be seen.
+     */
+    bool isInBackground() {
+        Widget widget = this;
+        while (widget !is null) {
+            // This is how containers like Notebook and Stack hide pages
+            if (!widget.getChildVisible()) return true;
+            widget = widget.getParent();
+        }
+        return false;
     }
 
     /**
@@ -3933,7 +4126,8 @@ public:
      * thumbnail drawing triggers them.
      */
     void notifySessionActive() {
-        if (deferShowBell) {
+        if (deferShowBell && vte !is null) {
+            deferShowBell = false;
             showBell();
         }
     }
@@ -3958,7 +4152,7 @@ public:
      * and returns the pid
      */
     bool isProcessRunning(out pid_t childPid) {
-        if (vte.getPty() is null)
+        if (vte is null || vte.getPty() is null)
             return false;
 
         if (isFlatpak()) {
@@ -3977,7 +4171,7 @@ public:
      */
     bool isProcessRunning(out string name) {
         // TODO: be correct for flatpak sandbox
-        if (vte.getPty() is null)
+        if (vte is null || vte.getPty() is null)
             return false;
         pid_t childPid;
         bool result = isProcessRunning(childPid);
@@ -4010,7 +4204,7 @@ public:
      * Called by the session to synchronize input
      */
     void handleSyncInput(SyncInputEvent sie) {
-        if (!isSynchronizedInput())
+        if (vte is null || !isSynchronizedInput())
             return;
 
         final switch (sie.eventType) {
@@ -4047,6 +4241,7 @@ public:
     }
 
     void triggerAction(string name, GVariant value) {
+        if (sagTerminalActions is null) return;
         SimpleAction action = cast(SimpleAction) sagTerminalActions.lookup(name);
         if (action !is null && action.getEnabled()) {
             action.activate(value);
@@ -4054,6 +4249,7 @@ public:
     }
 
     void toggleFind() {
+        if (rFind is null) return;
         if (!rFind.getRevealChild()) {
             rFind.setRevealChild(true);
             rFind.focusSearchEntry();
@@ -4064,7 +4260,7 @@ public:
     }
 
     bool isFindToggled() {
-        return rFind.getRevealChild();
+        return rFind !is null && rFind.getRevealChild();
     }
 
     JSONValue serialize(JSONValue value) {

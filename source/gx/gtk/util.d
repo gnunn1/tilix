@@ -28,6 +28,9 @@ import gobject.Type;
 import gobject.TypeInstance;
 import gobject.Value;
 
+import gdk.Device;
+import gdk.Screen;
+
 import gtk.Bin;
 import gtk.Box;
 import gtk.ComboBox;
@@ -125,6 +128,24 @@ bool isWayland(Window window) {
     GTypeInstance* instance = cast(GTypeInstance*)(window.getWindow().getObjectGStruct());
 
     return g_type_check_instance_is_a(instance, x11Type) == 0;
+}
+
+/**
+ * Whether the mouse is currently above the widget. The position of the
+ * mouse is not available under Wayland, this always returns false there.
+ */
+bool isPointerOver(Widget widget, Device device) {
+    Window window = cast(Window) widget.getToplevel();
+    if (device is null || window is null || window.getWindow() is null || !widget.getMapped() || isWayland(window)) return false;
+
+    Screen screen;
+    int x, y, windowX, windowY, widgetX, widgetY;
+    device.getPosition(screen, x, y);
+    window.getWindow().getOrigin(windowX, windowY);
+    if (!widget.translateCoordinates(window, 0, 0, widgetX, widgetY)) return false;
+    x -= windowX + widgetX;
+    y -= windowY + widgetY;
+    return x >= 0 && y >= 0 && x < widget.getAllocatedWidth() && y < widget.getAllocatedHeight();
 }
 
 /**

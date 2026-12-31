@@ -4,6 +4,8 @@
  */
 module gx.tilix.application;
 
+import core.memory;
+
 import std.algorithm;
 import std.conv;
 import std.experimental.logger;
@@ -61,6 +63,7 @@ import gtk.Window;
 import gx.gtk.actions;
 import gx.gtk.cairo;
 import gx.gtk.resource;
+import gx.gtk.threads;
 import gx.gtk.util;
 import gx.gtk.vte;
 import gx.i18n.l10n;
@@ -91,6 +94,12 @@ Tilix tilix;
 class Tilix : Application {
 
 private:
+
+    enum CLEANUP_DELAY_MS = 2000;
+    uint cleanupID;
+
+    // The shortcuts that are currently set for each action
+    string[][string] accelerators;
 
     enum ACTION_NEW_SESSION = "new-session";
     enum ACTION_ACTIVATE_SESSION = "activate-session";
@@ -312,7 +321,8 @@ private:
             preferenceDialog.close();
         }
 
-        foreach (window; appWindows) {
+        // Closing a window removes it from the array
+        foreach (window; appWindows.dup) {
             window.closeNoPrompt();
         }
     }
@@ -516,6 +526,7 @@ private:
 
     void setShortcut(string actionName, string shortcut) {
         if (shortcut == SHORTCUT_DISABLED) {
+            accelerators.remove(actionName);
             char** tmp = (new char*[1]).ptr;
             tmp[0] = cast(char*) '\0';
             gtk_application_set_accels_for_action(gtkApplication, Str.toStringz(actionName), tmp);
@@ -748,7 +759,24 @@ public:
         return cp.quake;
     }
 
+    /**
+     * Requests a garbage collection once things have settled down after closing terminals.
+     *
+     * Widgets are only released when their D object is collected. The garbage collector does not know how much memory these
+     * widgets use, all it sees is a couple of small objects, so left to itself it hardly ever runs.
+     */
+    void scheduleCleanup() {
+        if (cleanupID > 0) return;
+        cleanupID = threadsAddTimeoutDelegate(CLEANUP_DELAY_MS, delegate() {
+            cleanupID = 0;
+            GC.collect();
+            GC.minimize();
+            return false;
+        });
+    }
+
     void addAppWindow(AppWindow window) {
+        if (appWindows.canFind!(w => w is window)) return;
         appWindows ~= window;
         //GTK add window
         addWindow(window);
@@ -833,6 +861,11 @@ public:
         } else if (detailedActionName == getActionDetailedName(gx.tilix.terminal.actions.ACTION_PREFIX, gx.tilix.terminal.actions.ACTION_PASTE_PRIMARY)) {
             accels ~= ["<Shift>Insert"];
         }
+        // Every terminal registers the shortcuts of all of its actions but they are the same for the whole application. GTK
+        // rebuilds its list of shortcuts for every window each time so only do this when something changed.
+        string[]* current = detailedActionName in accelerators;
+        if (current !is null && *current == accels) return;
+        accelerators[detailedActionName] = accels.dup;
         super.setAccelsForAction(detailedActionName, accels);
     }
 

@@ -22,6 +22,7 @@ import gdkpixbuf.Pixbuf;
 import gdk.Atom;
 import gdk.Cairo;
 import gdk.Event;
+import gdk.RGBA;
 
 import gio.Settings : GSettings = Settings;
 
@@ -45,7 +46,9 @@ import gtk.Main;
 import gtk.Menu;
 import gtk.MenuItem;
 import gtk.Paned;
+import gtk.Requisition;
 import gtk.Stack;
+import gtk.StyleContext;
 import gtk.Version;
 import gtk.Widget;
 import gtk.Window;
@@ -328,8 +331,10 @@ private:
         Terminal maximizedTerminal;
         if (maximizedInfo.isMaximized) {
             if (maximizedInfo.terminal != terminal) {
-                restoreTerminal(maximizedInfo.terminal);
+                // Go through the terminal so that its own state stays in sync, remember which one
+                // it was since maximizedInfo gets cleared
                 maximizedTerminal = maximizedInfo.terminal;
+                maximizedTerminal.toggleMaximize();
             } else {
                 restoreTerminal(terminal);
             }
@@ -359,10 +364,10 @@ private:
             }
         }
 
-        if (maximizedTerminal !is null) {
-            maximizeTerminal(maximizedTerminal);
-        }
         showAll();
+        if (maximizedTerminal !is null && terminals.length > 1) {
+            maximizedTerminal.toggleMaximize();
+        }
     }
 
     /**
@@ -498,6 +503,8 @@ private:
         Container container = cast(Container) terminal.getParent();
         container.remove(terminal);
         container.destroy();
+        // Don't leave this to the garbage collector, see Terminal.finalizeTerminal
+        paned.destroy();
     }
 
     /**
@@ -966,6 +973,8 @@ private:
         JSONValue child = value[NODE_CHILD];
         trace(child.toPrettyString());
         groupChild.add(parseNode(child, sizeInfo));
+        // Something has to get the focus when the session is shown
+        if (currentTerminal is null && terminals.length > 0) currentTerminal = terminals[0];
 
         if (maximizedUUID.length > 0) {
             Terminal terminal = findTerminal(maximizedUUID);
@@ -1000,6 +1009,25 @@ private:
         getStyleContext.addClass("tilix-background");
 
         addOnDraw(&onDraw);
+
+        addOnDestroy(delegate(Widget) {
+            // Never use experimental logging in destructors, causes
+            // memory exceptions on GC for some reason
+
+            //Clean up terminal references
+            foreach(terminal; terminals) {
+                //trace("Removing terminal reference");
+                removeTerminalReferences(terminal);
+            }
+
+            terminals.length = 0;
+            mruTerminals.length = 0;
+
+            if (gsSettings !is null) {
+                gsSettings.destroy();
+                gsSettings = null;
+            }
+        });
     }
 
     bool onDraw(Scoped!Context cr, Widget w) {
@@ -1063,23 +1091,6 @@ public:
         createBaseUI();
         _sessionUUID = randomUUID().toString();
         _name = name;
-
-        this.addOnDestroy(delegate(Widget) {
-            // Never use experimental logging in destructors, causes
-            // memory exceptions on GC for some reason
-
-            //Clean up terminal references
-            foreach(terminal; terminals) {
-                //trace("Removing terminal reference");
-                removeTerminalReferences(terminal);
-            }
-
-            terminals.length = 0;
-            mruTerminals.length = 0;
-
-            gsSettings.destroy();
-            gsSettings = null;
-        });
     }
 
     debug(Destructors) {
@@ -1169,8 +1180,11 @@ public:
             paned.updateRatio();
         }
 
-        // Make sure that generated JSON won't be locale-specific
+        // Make sure that generated JSON won't be locale-specific, passing null only returns the current locale. It has
+        // to be copied since the next call to setlocale can overwrite it.
+        string locale = to!string(setlocale(LC_ALL, null));
         setlocale(LC_ALL, "C");
+        scope(exit) setlocale(LC_ALL, toStringz(locale));
         JSONValue root = ["version" : "1.0"];
         root.object[NODE_NAME] = _name;
         root.object[NODE_SYNCHRONIZED_INPUT] = _synchronizeInput;
@@ -1180,7 +1194,6 @@ public:
         root.object[NODE_CHILD] = serializeWidget(gx.gtk.util.getChildren!(Widget)(groupChild, false)[0], sizeInfo);
         root.object[NODE_UUID] = _sessionUUID;
         root[NODE_TYPE] = WidgetType.SESSION;
-        setlocale(LC_ALL, null);
         return root;
     }
 
@@ -1270,15 +1283,107 @@ public:
     }
 
     /**
-     * Used to support re-parenting to enable a thumbnail
-     * image to be drawn off screen
+     * Terminals can only be drawn when they have a size and the resources needed for drawing. GTK takes care of that the
+     * first time that something is shown, which means that nothing can be drawn for a session that was loaded
+     * but not used yet, or when a terminal was closed in a session that is not on the screen.
      */
-    @property Widget drawable() {
-        if (maximizedInfo.isMaximized) {
-            return maximizedInfo.terminal;
-        } else {
-            return groupChild;
+    void prepareThumbnail() {
+        Widget parent = getParent();
+        if (getMapped() || parent is null || !parent.getRealized()) return;
+        Terminal[] visible = maximizedInfo.isMaximized ? [maximizedInfo.terminal] : terminals;
+        if (visible.all!(t => t.canDrawThumbnail())) return;
+
+        GtkAllocation allocation;
+        getAllocation(allocation);
+        // Never had a size, in that case use all of the space
+        if (allocation.width <= 1 || allocation.height <= 1) parent.getAllocation(allocation);
+        // GTK insists on being asked for the preferred size before setting one
+        Requisition minimum, natural;
+        getPreferredSize(minimum, natural);
+        allocation.width = max(allocation.width, minimum.width);
+        allocation.height = max(allocation.height, minimum.height);
+        sizeAllocate(&allocation);
+        foreach (terminal; visible) terminal.prepareThumbnail();
+    }
+
+    /**
+     * Draws a miniature version of the session that fits the specified size, this works regardless
+     * of whether the session is currently on the screen or not.
+     */
+    void drawThumbnail(Context cr, int width, int height) {
+        cr.save();
+        scope(exit) cr.restore();
+
+        StyleContext.renderBackground(getStyleContext(), cr, 0, 0, width, height);
+
+        // Note a session that has not been shown yet has no size
+        int sessionWidth = getAllocatedWidth();
+        int sessionHeight = getAllocatedHeight();
+        if (!getRealized() || sessionWidth <= 1 || sessionHeight <= 1) return;
+
+        double scale = min(to!double(width) / sessionWidth, to!double(height) / sessionHeight);
+        cr.translate((width - sessionWidth * scale) / 2, (height - sessionHeight * scale) / 2);
+        cr.scale(scale, scale);
+
+        AppWindow window = cast(AppWindow) getToplevel();
+        ImageSurface isBGImage = (window is null) ? null : window.getBackgroundImage(this);
+        if (isBGImage !is null) {
+            cr.setSourceSurface(isBGImage, 0, 0);
+            cr.paint();
         }
+
+        foreach (terminal; maximizedInfo.isMaximized ? [maximizedInfo.terminal] : terminals) {
+            int x, y;
+            if (!terminal.translateCoordinates(this, 0, 0, x, y)) continue;
+            cr.save();
+            cr.translate(x, y);
+            cr.rectangle(0, 0, terminal.getAllocatedWidth(), terminal.getAllocatedHeight());
+            cr.clip();
+            terminal.drawThumbnail(cr);
+            cr.restore();
+        }
+
+        // The splitters are too thin to be visible at this size, use a line of a single pixel instead
+        RGBA color;
+        if (terminals.length < 2 || maximizedInfo.isMaximized || !getStyleContext().lookupColor("borders", color)) return;
+        cr.setSourceRgba(color.red, color.green, color.blue, color.alpha);
+        cr.setLineWidth(1.0 / scale);
+        foreach (terminal; terminals) {
+            int x, y;
+            if (!terminal.translateCoordinates(this, 0, 0, x, y)) continue;
+            // Only the edges between terminals, the thumbnail itself has a border already
+            if (x > 0) {
+                cr.moveTo(x, y);
+                cr.lineTo(x, y + terminal.getAllocatedHeight());
+            }
+            if (y > 0) {
+                cr.moveTo(x, y);
+                cr.lineTo(x + terminal.getAllocatedWidth(), y);
+            }
+        }
+        cr.stroke();
+    }
+
+    /**
+     * A value that changes when a thumbnail drawn earlier no longer matches the session
+     */
+    @property size_t thumbnailHash() {
+        size_t hash = hashOf(getAllocatedWidth(), hashOf(getAllocatedHeight()));
+        hash = hashOf(getRealized(), hashOf(maximizedInfo.isMaximized, hash));
+        foreach (terminal; maximizedInfo.isMaximized ? [maximizedInfo.terminal] : terminals) {
+            GtkAllocation allocation;
+            terminal.getAllocation(allocation);
+            hash = hashOf(terminal.uuid, hashOf(terminal.contentVersion, hash));
+            hash = hashOf(allocation.x, hashOf(allocation.y, hashOf(allocation.width, hashOf(allocation.height, hash))));
+        }
+        return hash;
+    }
+
+    /**
+     * The number of terminals in the session
+     */
+    @property size_t terminalCount() {
+        return terminals.length;
     }
 
     /**
@@ -1385,6 +1490,7 @@ public:
      */
     void focusDirection(string direction) {
         trace("Focusing ", direction);
+        if (currentTerminal is null) return;
 
         Widget appWindow = currentTerminal.getToplevel();
         GtkAllocation appWindowAllocation;
@@ -1413,7 +1519,8 @@ public:
                 xPos += 20;
                 break;
             default:
-                break;
+                // Without this the loop would never end
+                return;
             }
 
             // If the x/y position lands in another terminal, focus it
@@ -1439,7 +1546,12 @@ public:
         if (maximizedInfo.isMaximized && maximizedInfo.terminal != terminal) {
             return swapMaximized(terminal);
         }
-        terminal.focusTerminal();
+        // The terminal doesn't get the focus when this isn't the active session, make sure
+        // that it does when the session is activated
+        currentTerminal = terminal;
+        // Leave the keyboard to the sidebar while that is open, focus is restored when it gets closed
+        AppWindow window = cast(AppWindow) getToplevel();
+        if (window is null || !window.isSideBarVisible()) terminal.focusTerminal();
         return true;
     }
 
@@ -1853,15 +1965,27 @@ private:
                 n.paned.setPosition(n.pos);
                 // Add idle handler to reset child properties and take one more stab at setting position. GTKPaned
                 // is annoying about doing things behind your back
-                threadsAddIdleDelegate(delegate() {
-                    tracef("    2nd pass, Node set to pos %d from pos %d", n.pos, n.paned.getPosition());
-                    n.paned.setPosition(n.pos);
-                    n.paned.childSetProperty(n.paned.getChild1(), "resize", new Value(PANED_RESIZE_MODE));
-                    n.paned.childSetProperty(n.paned.getChild2(), "resize", new Value(PANED_RESIZE_MODE));
-                    return false;
-                });
+                schedule2ndPass(n);
             }
         }
+    }
+
+    /**
+     * This needs to be a separate method since all delegates created in a loop share the
+     * same loop variable, i.e. only the last pane would get a second pass.
+     */
+    void schedule2ndPass(PanedNode n) {
+        threadsAddIdleDelegate(delegate() {
+            // Can be gone by now if a terminal was closed in the meantime
+            Widget child1 = n.paned.getChild1();
+            Widget child2 = n.paned.getChild2();
+            if (n.paned.inDestruction() || child1 is null || child2 is null) return false;
+            tracef("    2nd pass, Node set to pos %d from pos %d", n.pos, n.paned.getPosition());
+            n.paned.setPosition(n.pos);
+            n.paned.childSetProperty(child1, "resize", new Value(PANED_RESIZE_MODE));
+            n.paned.childSetProperty(child2, "resize", new Value(PANED_RESIZE_MODE));
+            return false;
+        });
     }
 
     void updateResizeProperty(PanedNode node) {

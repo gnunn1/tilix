@@ -80,6 +80,7 @@ import gx.gtk.actions;
 import gx.gtk.dialog;
 import gx.gtk.resource;
 import gx.gtk.settings;
+import gx.gtk.threads;
 import gx.gtk.util;
 import gx.gtk.vte;
 
@@ -368,9 +369,16 @@ private:
         string uuid = row.uuid;
         int index = getChildIndex(lbSide, row) - 1;
         lbSide.remove(row);
+        // Can be called from the menu of the row itself
+        threadsAddIdleDelegate(delegate() {
+            row.destroy();
+            return false;
+        });
         prfMgr.deleteProfile(uuid);
-        if (index < 0) index = 0;
-        lbSide.selectRow(lbSide.getRowAtIndex(index));
+        // Select the profile that takes the place of the deleted one, otherwise the one before it
+        ListBoxRow next = lbSide.getRowAtIndex(index + 1);
+        if (next is null) next = lbSide.getRowAtIndex(max(index, 0));
+        lbSide.selectRow(next);
         updateUI();
         updateDefaultProfileMarker();
     }
@@ -819,7 +827,7 @@ private:
             if (defaultValue == SHORTCUT_DISABLED) {
                 tsShortcuts.setValue(iter, COLUMN_SHORTCUT, _(SHORTCUT_DISABLED));
                 updateShortcutSetting(iter, SHORTCUT_DISABLED);
-            } else if (checkAndPromptChangeShortcut(action, defaultValue)) {
+            } else if (checkAndPromptChangeShortcut(action, acceleratorNameToLabel(defaultValue))) {
                 //gsShortcuts.setString(action, defaultValue);
                 updateShortcutSetting(iter, defaultValue);
                 uint key;
@@ -856,6 +864,7 @@ private:
             GSettings gsProfile = prfMgr.getProfileSettings(uuid);
             if (gsProfile !is null) {
                 gsProfile.setString(SETTINGS_PROFILE_SHORTCUT_KEY, shortcut);
+                gsProfile.destroy();
             }
             if (shortcut != SHORTCUT_DISABLED) {
                 tilix.addAccelerator(shortcut, getActionDetailedName(ACTION_PREFIX_TERMINAL,ACTION_PROFILE_SELECT), new GVariant(uuid));
@@ -1063,7 +1072,7 @@ private:
     }
 
     void loadShortcutsFromProfile(TreeStore ts) {
-        TreeIter currentIter = appendValues(ts, null, ["Profile"]);
+        TreeIter currentIter = appendValues(ts, null, [_("Profile")]);
         string[] uuids = prfMgr.getProfileUUIDs();
         foreach(uuid; uuids) {
             GSettings gsProfile = prfMgr.getProfileSettings(uuid);

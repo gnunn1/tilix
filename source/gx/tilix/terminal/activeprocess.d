@@ -1,184 +1,95 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
+ * distributed with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ */
 module gx.tilix.terminal.activeprocess;
 
 import core.sys.posix.unistd;
-import core.thread;
 
-import std.algorithm;
 import std.array;
 import std.conv;
-import std.experimental.logger;
 import std.file;
-import std.path;
+import std.format;
 import std.string;
 
-
 /**
-* A stripped-down (plus extended) version of psutil's Process class.
-*/
-class Process {
+ * Determines the process that is active in a terminal, i.e. the leader of the foreground
+ * process group of the terminal that the shell is attached to.
+ *
+ * Params:
+ *  shellPid = The process ID of the shell that was spawned for the terminal
+ *  activePid = Set to the process ID of the active process, this is the shell itself when it is waiting for a command
+ *  activeName = Set to the name of the active process
+ *
+ * Returns: false if the active process could not be determined
+ */
+bool getActiveProcess(pid_t shellPid, out pid_t activePid, out string activeName) {
+    ProcessStat shell;
+    if (!readProcessStat(shellPid, shell)) return false;
 
-    pid_t pid;
-    string[] processStat;
-    static Process[pid_t] processMap;
-    static Process[][pid_t] sessionMap;
-
-    this(pid_t p)
-    {
-        pid = p;
-        processStat = parseStatFile();
+    ProcessStat active;
+    // The group leader may be gone already when the first process of a pipeline has finished
+    if (shell.foregroundGroup > 0 && readProcessStat(shell.foregroundGroup, active)) {
+        activePid = shell.foregroundGroup;
+        activeName = active.name;
+    } else {
+        activePid = shellPid;
+        activeName = shell.name;
     }
-
-    @property string name() {
-        return processStat[0];
-    }
-
-    @property pid_t ppid() {
-        return to!pid_t(processStat[2]);
-    }
-
-    string[] parseStatFile() {
-        try {
-            string data = to!string(cast(char[])read(format("/proc/%d/stat", pid)));
-            size_t rpar = data.lastIndexOf(")");
-            string name = data[data.indexOf("(") + 1..rpar];
-            string[] other  = data[rpar + 2..data.length].split;
-            return name ~ other;
-        } catch (FileException fe) {
-            warning(fe);
-            }
-        return "? 0 0 0 0 0 0".split;
-    }
-
-    /**
-    * Foreground process has a controlling terminal and
-    * process group id == terminal process group id.
-    */
-    bool isForeground() {
-        if (!Process.pidExists(pid)) {
-            return false;
-        }
-        // Need updated version.
-        string[] tempStat = parseStatFile();
-        long pgrp = to!long(tempStat[3]);
-        long tty = to!long(tempStat[5]);
-        long tpgid = to!long(tempStat[6]);
-        return tty > 0 && pgrp == tpgid;
-    }
-
-    bool hasTTY() {
-        return to!long(processStat[5]) > 0;
-    }
-
-    /**
-    * Shell PID == session ID
-    */
-    pid_t sessionID() {
-        return to!pid_t(processStat[4]);
-    }
-
-    /**
-    * Return true if this process has any foreground child process.
-    * Note that `Process.sessionMap` contains foreground processes only.
-    */
-    bool hasForegroundChildren() {
-        foreach (p; Process.sessionMap.get(sessionID(), [])) {
-            if (p.ppid == pid) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-    * Get all running PIDs.
-    */
-    static pid_t[] pids() {
-        return std.file.dirEntries("/proc", SpanMode.shallow)
-            .filter!(a => std.path.baseName(a.name).isNumeric)
-            .map!(a => to!pid_t(std.path.baseName(a.name)))
-            .array;
-    }
-
-    static bool pidExists(pid_t p) {
-            return exists(format("/proc/%d", p));
-    }
-
-    /**
-    * Create `Process` object of all PIDs and store them in
-    * `Process.processMap` and store foreground processes
-    * in `Process.sessionMap` using session id as their key.
-    */
-    static void updateMap() {
-
-        Process add(pid_t p) {
-            auto proc = new Process(p);
-            Process.processMap[p] = proc;
-            return proc;
-        }
-
-        void remove(pid_t p) {
-            Process.processMap.remove(p);
-        }
-
-        auto pids = Process.pids().sort();
-        auto pmapKeys = Process.processMap.keys.sort();
-        auto gonePids = setDifference(pmapKeys, pids);
-
-        foreach(p; gonePids) {
-            remove(p);
-        }
-
-        Process.processMap.rehash;
-        Process proc;
-        Process.sessionMap.clear;
-
-        foreach(p; pids) {
-            if (p in Process.processMap) {
-                proc = Process.processMap[p]; // Cached process.
-            } else if (Process.pidExists(p)) {
-                proc = add(p); // New Process.
-            }
-            // Taking advantages of short-circuit operator `&&` using `proc.hasTTY()`
-            // to reduce calling on `proc.isForeground()`.
-            if (proc !is null && proc.hasTTY() && proc.isForeground()) {
-                Process.sessionMap[proc.sessionID()] ~= proc;
-            }
-        }
-    }
+    return true;
 }
 
+private:
+
+struct ProcessStat {
+    string name;
+    /// ID of the foreground process group of the controlling terminal, -1 if there is none
+    pid_t foregroundGroup = -1;
+}
+
+bool readProcessStat(pid_t pid, out ProcessStat stat) {
+    string data;
+    try {
+        data = cast(string) read(format("/proc/%d/stat", pid));
+    } catch (FileException) {
+        // Process is gone
+        return false;
+    }
+    return parseProcessStat(data, stat);
+}
 
 /**
- * Get active process list of all terminals.
- * `Process.sessionMap` contains foreground processes of all
- * open terminals using session id (shell PID) as their key. We are
- * iterating through all processes for each session id and trying
- * to find their active process and finally returning all active process.
- * Returning all active process is very efficient when there are too
- * many open terminals comparing to find the active process of several
- * terminals one by one.
+ * Parses the contents of /proc/[pid]/stat, see man 5 proc. The name of the process
+ * is in parentheses and can itself contain both spaces and parentheses.
  */
-Process[pid_t] getActiveProcessList() {
-    //  Update `Process.sessionMap` and `Process.processMap`.
-    Process.updateMap();
-    Process[pid_t] ret;
-    foreach(shellChild; Process.sessionMap.byValue()) {
-         // The shell process has only one foreground
-         // process, so, it is an active process.
-        if (shellChild.length == 1) {
-            auto proc = shellChild[0];
-            ret[proc.sessionID()] = proc;
-        } else {
-            // Probably, the last item is the active process.
-            foreach_reverse(proc; shellChild) {
-                // If a foreground process has no foreground
-                // child process then it is an active process.
-                if (!proc.hasForegroundChildren()) {
-                    ret[proc.sessionID()] = proc;
-                    break;
-                }
-            }
-        }
+bool parseProcessStat(string data, out ProcessStat stat) {
+    ptrdiff_t lpar = data.indexOf('(');
+    ptrdiff_t rpar = data.lastIndexOf(')');
+    if (lpar < 0 || rpar < lpar) return false;
+
+    // Fields after the name: state, ppid, pgrp, session, tty_nr, tpgid
+    string[] fields = data[rpar + 1 .. $].split();
+    if (fields.length < 6) return false;
+    try {
+        stat.foregroundGroup = to!pid_t(fields[5]);
+    } catch (ConvException) {
+        return false;
     }
-    return ret;
+    stat.name = data[lpar + 1 .. rpar];
+    return true;
+}
+
+unittest {
+    ProcessStat stat;
+    assert(parseProcessStat("42 (bash) S 1 42 42 34816 77 4194304 1", stat));
+    assert(stat.name == "bash");
+    assert(stat.foregroundGroup == 77);
+    // Names are allowed to contain spaces and parentheses
+    assert(parseProcessStat("42 (a (b) c) S 1 42 42 0 -1 4194304 1", stat));
+    assert(stat.name == "a (b) c");
+    assert(stat.foregroundGroup == -1);
+    // Truncated or invalid data
+    assert(!parseProcessStat("", stat));
+    assert(!parseProcessStat("42 (bash) S 1", stat));
+    assert(!parseProcessStat("42 (bash) S 1 42 42 0 x 1", stat));
 }

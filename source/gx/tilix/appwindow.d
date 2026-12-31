@@ -245,6 +245,7 @@ private:
         nb.addOnSwitchPage(delegate(Widget page, uint, Notebook) {
             trace("Switched Sessions");
             Session session = cast(Session) page;
+            if (session is null) return;
             //Remove any sessions associated with current page
             sessionNotifications.remove(session.uuid);
             updateTitle();
@@ -252,16 +253,18 @@ private:
             session.notifyActive();
             session.focusRestore();
             saSyncInput.setState(new GVariant(session.synchronizeInput));
-            if (!useTabs && sb.getChildRevealed() && getCurrentSession() !is null) {
-                sb.selectSession(getCurrentSession().uuid);
+            if (!useTabs && sb.getRevealChild()) {
+                sb.selectSession(session.uuid);
             }
             if (useTabs) {
                 threadsAddIdleDelegate(delegate() {
+                    // The session can be closed or moved to another window before we get here
+                    if (_destroyed || nb.pageNum(session) < 0) return false;
                     // Delay focus restore
                     trace("Delayed focus restore");
                     session.focusRestore();
                     SessionTabLabel label = cast(SessionTabLabel) nb.getTabLabel(session);
-                    label.showNewOutput(false);
+                    if (label !is null) label.showNewOutput(false);
                     return false;
                 });
             }
@@ -489,11 +492,10 @@ private:
             saViewSideBar = registerActionWithSettings(this, "win", ACTION_WIN_SIDEBAR, gsShortcuts, delegate(GVariant value, SimpleAction sa) {
                 bool newState = !sa.getState().getBoolean();
                 trace("Sidebar action activated " ~ to!string(newState));
-                // Note that populate sessions does some weird shit with event
-                // handling, don't trigger UI activity until after it is done
-                // See comments in gx.gtk.cairo.getWidgetImage
                 if (newState) {
-                    sb.populateSessions(getSessions(), getCurrentSession().uuid, sessionNotifications, nb.getAllocatedWidth(), nb.getAllocatedHeight());
+                    updateSideBar();
+                    Session current = getCurrentSession();
+                    if (current !is null) sb.selectSession(current.uuid);
                     sb.showAll();
                 }
                 sb.setRevealChild(newState);
@@ -586,8 +588,10 @@ private:
 
         //Close Session
         registerActionWithSettings(sessionActions, ACTION_PREFIX, ACTION_SESSION_CLOSE, gsShortcuts, delegate(GVariant, SimpleAction) {
+            Session session = getCurrentSession();
+            if (session is null) return;
             CumulativeResult!bool results = new CumulativeResult!bool();
-            onUserSessionClose(getCurrentSession().uuid, results);
+            onUserSessionClose(session.uuid, results);
         });
 
         //Load Session
@@ -602,6 +606,7 @@ private:
         //Change name of session
         registerActionWithSettings(sessionActions, ACTION_PREFIX, ACTION_SESSION_NAME, gsShortcuts, delegate(GVariant, SimpleAction) {
             Session session = getCurrentSession();
+            if (session is null) return;
 
             MessageDialog dialog = new MessageDialog(this, DialogFlags.MODAL + DialogFlags.USE_HEADER_BAR, MessageType.QUESTION, ButtonsType.OK_CANCEL, _("Enter a new name for the session"), null);
             dialog.setTransientFor(this);
@@ -637,7 +642,8 @@ private:
         saSyncInput = registerActionWithSettings(sessionActions, ACTION_PREFIX, ACTION_SESSION_SYNC_INPUT, gsShortcuts, delegate(GVariant value, SimpleAction sa) {
             bool newState = !sa.getState().getBoolean();
             sa.setState(new GVariant(newState));
-            getCurrentSession().synchronizeInput = newState;
+            Session session = getCurrentSession();
+            if (session !is null) session.synchronizeInput = newState;
             mbSessionActions.setActive(false);
         }, null, new GVariant(false));
 
@@ -886,9 +892,11 @@ private:
     }
 
     void reorderCurrentSessionRelative(int offset) {
-        int page = nb.getCurrentPage();
+        int page = nb.getCurrentPage() + offset;
         Session session = getCurrentSession();
-        nb.reorderChild(session, page + offset);
+        // Note that a negative page would move the session to the end
+        if (session is null || page < 0 || page >= nb.getNPages()) return;
+        nb.reorderChild(session, page);
         updateUIState();
     }
 
@@ -900,13 +908,10 @@ private:
             result.addResult(false);
             return;
         }
-        int index;
-        if (!after) {
-            index = nb.pageNum(targetSession);
-        } else {
-            index = nb.pageNum(targetSession);
-            if (index == nb.getNPages() - 1) index = -1;
-        }
+        // The position is the one the session has after it was removed from its current position
+        int index = nb.pageNum(targetSession);
+        if (nb.pageNum(sourceSession) < index) index--;
+        if (after) index++;
         nb.reorderChild(sourceSession, index);
         result.addResult(true);
         updateUIState();
@@ -966,8 +971,8 @@ private:
     }
 
     AppWindow cloneWindow() {
+        // Note that the window adds itself to the application
         AppWindow result = new AppWindow(tilix, useTabs);
-        tilix.addAppWindow(result);
 
         result.setDefaultSize(getAllocatedWidth(), getAllocatedHeight());
         if (isMaximized) result.maximize();
@@ -1004,8 +1009,7 @@ private:
         if (!isNewSession) {
             removeSession(session);
         }
-        AppWindow window = cloneWindow();//new AppWindow(tilix);
-        tilix.addAppWindow(window);
+        AppWindow window = cloneWindow();
         window.initialize(session);
         window.move(x, y);
         window.showAll();
@@ -1017,8 +1021,9 @@ private:
             updateUIState();
             updateTitle();
             if (stateChange == SessionStateChange.TERMINAL_FOCUSED) {
+                ITerminal terminal = getActiveTerminal();
                 Signals.handlerBlock(tbFind, _tbFindToggledId);
-                tbFind.setActive(getActiveTerminal().isFindToggled());
+                tbFind.setActive(terminal !is null && terminal.isFindToggled());
                 Signals.handlerUnblock(tbFind, _tbFindToggledId);
             }
         }
@@ -1034,7 +1039,19 @@ private:
         }
     }
 
+    /**
+     * Updates the list of sessions in the sidebar
+     */
+    void updateSideBar() {
+        sb.updateSessions(getSessions(), sessionNotifications, nb.getAllocatedWidth(), nb.getAllocatedHeight());
+    }
+
     void updateUIState() {
+        // Closing sessions as part of the window being destroyed ends up here too
+        if (_destroyed) return;
+        if (!useTabs && sb.getRevealChild()) {
+            updateSideBar();
+        }
         if (!useTabs) {
             tbSideBar.queueDraw();
         }
@@ -1169,8 +1186,9 @@ private:
             //if session not visible send to local handler
         }
         // If session not active, keep copy locally
-        if (sessionUUID != getCurrentSession().uuid) {
-            tracef("SessionUUID: %s versusterminal. Notification UUID: %s", sessionUUID, getCurrentSession().uuid);
+        Session current = getCurrentSession();
+        if (current !is null && sessionUUID != current.uuid) {
+            tracef("SessionUUID: %s versusterminal. Notification UUID: %s", sessionUUID, current.uuid);
             //handle session level notifications here
             ProcessNotificationMessage msg = ProcessNotificationMessage(terminalUUID, summary, _body);
             if (sessionUUID in sessionNotifications) {
@@ -1200,8 +1218,12 @@ private:
     }
 
     void onWindowDestroyed(Widget) {
+        if (_destroyed) return;
         tracef("AppWindow %s destroyed", uuid);
         _destroyed = true;
+        removeTimeout();
+        // Stop listening for changes, there is no user interface left to update
+        gsSettings.destroy();
         tilix.withdrawNotification(uuid);
         tilix.removeAppWindow(this);
         sessionActions.destroy();
@@ -1411,7 +1433,7 @@ private:
         // Calculate Height and offset for bottom positioning
         int height = to!int(rect.height * heightPercent);
         if (!wayland && heightPercent < 1 && gsSettings.getString(SETTINGS_QUAKE_WINDOW_POSITION_KEY)==SETTINGS_QUAKE_WINDOW_POSITION_VALUES[1]) {
-            rect.y = rect.height - height;
+            rect.y = rect.y + rect.height - height;
         }
         rect.height = height;
 
@@ -1550,7 +1572,8 @@ private:
      */
     void saveSession(bool showSaveAsDialog = true) {
         Session session = getCurrentSession();
-        if (session !is null && (session.filename.length <= 0 || showSaveAsDialog)) {
+        if (session is null) return;
+        if (session.filename.length <= 0 || showSaveAsDialog) {
             fcd = new FileChooserDialog(
               _("Save Session"),
               this,
@@ -1565,9 +1588,12 @@ private:
             fcd.setDefaultResponse(ResponseType.OK);
             if (session.filename.length > 0) {
                 fcd.setCurrentFolder(dirName(session.filename));
-                fcd.setCurrentName(session.filename.length > 0 ? baseName(session.filename) : session.displayName ~ ".json");
-            } else if (DialogPath.SAVE_SESSION in dialogPaths) {
-                fcd.setCurrentFolder(dialogPaths[DialogPath.SAVE_SESSION]);
+                fcd.setCurrentName(baseName(session.filename));
+            } else {
+                if (DialogPath.SAVE_SESSION in dialogPaths) {
+                    fcd.setCurrentFolder(dialogPaths[DialogPath.SAVE_SESSION]);
+                }
+                fcd.setCurrentName(session.displayName.replace("/", "-") ~ ".json");
             }
 
             fcd.addOnResponse(delegate(int response, Dialog) {
@@ -1773,7 +1799,9 @@ public:
 
                 trace("Focus lost, waiting to hide quake window");
                 // store a reference to this timeout so that it may be canceled if we regain focus
+                removeTimeout();
                 timeoutID = threadsAddTimeoutDelegate(gsSettings.getInt(SETTINGS_QUAKE_HIDE_LOSE_FOCUS_DELAY_KEY), delegate() {
+                    timeoutID = 0;
                     trace("Focus lost and timeout reached, hiding quake window");
                     if (isVisible()) {
                         this.hide();
@@ -1846,6 +1874,13 @@ public:
     void closeNoPrompt() {
         _noPrompt = true;
         close();
+    }
+
+    /**
+     * Whether the user is currently selecting a session in the sidebar
+     */
+    bool isSideBarVisible() {
+        return !useTabs && sb !is null && sb.getRevealChild();
     }
 
     /**
@@ -2111,14 +2146,32 @@ private:
     enum PAGE_LABEL = "label";
     enum PAGE_EDIT = "edit";
 
+    // Whether the user is currently editing the name
+    bool editing;
+
+    /**
+     * Switches back to the label. This moves the focus away from the entry which ends
+     * up here again so keep track of whether there still is something to do.
+     */
+    void finishEdit(bool save) {
+        if (!editing) return;
+        editing = false;
+        string name = lblEditBox.getText().strip();
+        if (save && name.length > 0 && session !is null) {
+            session.name(name);
+        }
+        stTitle.setVisibleChildName(PAGE_LABEL);
+        if (session !is null) session.focusRestore();
+    }
+
 	void closeClicked(Button button) {
-		onCloseClicked.emit(session);
+		if (session !is null) onCloseClicked.emit(session);
 	}
 
 public:
 
 	this(PositionType position, string text, Session session) {
-		super( (position==PositionType.LEFT || PositionType.RIGHT)?Orientation.VERTICAL:Orientation.HORIZONTAL , 5);
+		super( (position==PositionType.LEFT || position==PositionType.RIGHT)?Orientation.VERTICAL:Orientation.HORIZONTAL , 5);
 
 		this.session = session;
 
@@ -2151,6 +2204,7 @@ public:
         lblBox.addOnButtonPress(delegate(Event event, Widget w) {
             if (event.getEventType() == EventType.DOUBLE_BUTTON_PRESS && event.button.button == MouseButton.PRIMARY) {
                 lblEditBox.setText(session.name());
+                editing = true;
                 stTitle.setVisibleChildName(PAGE_EDIT);
                 lblEditBox.grabFocus();
                 return true;
@@ -2163,12 +2217,7 @@ public:
         lblEditBox = new Entry();
         lblEditBox.setHexpand(true);
         lblEditBox.addOnFocusOut(delegate(Event event, Widget w) {
-            string text = lblEditBox.getText().strip();
-            if (text.length == 0)
-                return GDK_EVENT_PROPAGATE;
-
-            session.name(text);
-            stTitle.setVisibleChildName(PAGE_LABEL);
+            finishEdit(true);
             return GDK_EVENT_PROPAGATE;
         });
         lblEditBox.addOnKeyPress(delegate (Event event, Widget widget) {
@@ -2176,11 +2225,11 @@ public:
             if (event.getKeyval(keyval)) {
                 switch (keyval) {
                     case GdkKeysyms.GDK_Escape:
-                        stTitle.setVisibleChildName(PAGE_LABEL);
+                        finishEdit(false);
                         return true;
                     case GdkKeysyms.GDK_Return:
-                        session.name(text);
-                        stTitle.setVisibleChildName(PAGE_LABEL);
+                    case GdkKeysyms.GDK_KP_Enter:
+                        finishEdit(true);
                         return true;
                     default:
                 }
